@@ -90,7 +90,6 @@ const MAX_GROUP_ID_TABLE: usize = 4;
 // 0 for end devices
 const MAX_ROUTE_RECORD_TABLE: usize = 8;
 const MAX_NWK_ADDRESS_MAP: usize = 16;
-const MAX_MAC_INTERFACE_TABLE: usize = 1;
 // active plus alternate network key (4.6.3.4.2)
 const MAX_SECURITY_KEYS: usize = 2;
 // 4.3.1.2 step 6 bounds the incoming counters by security keys x neighbors
@@ -331,7 +330,12 @@ construct_ib! {
         leave_request_without_rejoin_allowed: bool = true,
         #[setter = update_ieee_address]
         ieee_address: IeeeAddress, // read only
-        // TODO: mac_interface_table (StorageVec<MacInterface, MAX_MAC_INTERFACE_TABLE>) not yet implemented
+        // Channel In Use of the nwkMacInterfaceTable (Table 3-61), the only
+        // non-constant field for a single 2.4 GHz interface; 0 = not on a channel
+        #[cell = atomic]
+        #[storage_key = 42]
+        #[setter = update_channel_in_use]
+        channel_in_use: u8 = 0,
     }
 }
 
@@ -509,11 +513,6 @@ impl_byte! {
         pub network_address: ShortAddress,
     }
 }
-
-/// See Table 3-61.
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub(crate) struct MacInterface {}
 
 impl_byte! {
     /// See Table 4-3.

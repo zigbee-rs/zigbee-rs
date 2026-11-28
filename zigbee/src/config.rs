@@ -3,9 +3,9 @@
 //! The layers below take their own spec-shaped configuration —
 //! `zigbee_core::Config` for the ZDO, `DeviceDescriptorConfig` for the
 //! descriptors an interviewer asks for — and several values appear in more than
-//! one of them: the logical device type, the MAC capability byte, the operating
-//! channel. [`StackConfig`] is the single source for those, deriving the
-//! per-layer configuration from it so the copies cannot drift apart.
+//! one of them: the logical device type and the MAC capability byte.
+//! [`StackConfig`] is the single source for those, deriving the per-layer
+//! configuration from it so the copies cannot drift apart.
 
 use zigbee_core::nwk::nib::CapabilityInformation;
 use zigbee_core::zdo::config::DiscoveryType;
@@ -17,10 +17,24 @@ pub struct NetworkConfig {
     /// Extended PAN id to join, rejoin, or steer onto.
     pub extended_pan_id: IeeeAddress,
     /// Channels scanned when joining, and when looking for a new parent
-    /// (3.6.1.4.2). The first one is the operating channel.
+    /// (3.6.1.4.2). The channel joined on is remembered across resets.
     pub channels: core::ops::Range<u8>,
     /// Scan duration exponent used for those scans.
     pub scan_duration: u8,
+}
+
+impl NetworkConfig {
+    /// Every 2.4 GHz channel (11 to 26).
+    pub const ALL_CHANNELS: core::ops::Range<u8> = 11..27;
+
+    /// Scan every 2.4 GHz channel for the network at `extended_pan_id`.
+    pub fn new(extended_pan_id: IeeeAddress) -> Self {
+        Self {
+            extended_pan_id,
+            channels: Self::ALL_CHANNELS,
+            scan_duration: 4,
+        }
+    }
 }
 
 /// What this device is on that network.
@@ -166,16 +180,10 @@ impl<'a> StackConfig<'a> {
         &self.descriptors
     }
 
-    /// The operating channel: the first of the configured channels.
-    pub fn channel(&self) -> u8 {
-        self.network.channels.start
-    }
-
     /// The ZDO configuration derived from this one, for
     /// [`zigbee_core::zdo::ZigbeeDevice::new`] and `BaseDeviceBehavior::new`.
     pub fn zdo(&self) -> zigbee_core::Config {
         zigbee_core::Config {
-            radio_channel: self.channel(),
             device_discovery_type: self.device.discovery_type,
             device_type: self.device.logical_type,
         }

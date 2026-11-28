@@ -53,6 +53,24 @@ const TRANSPORT_KEY_POLL_RETRIES: u8 = 20;
 // receive loop plus application tasks waiting to talk to the network
 const MAX_JOIN_WAITERS: usize = 4;
 
+/// Where [`ZigbeeDevice::rejoin`] looks for a parent once the remembered one
+/// does not answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum RejoinScan {
+    /// Nowhere: only the remembered parent on the current channel is tried,
+    /// as the initialization procedure does (BDB 7.1 step 4).
+    CurrentChannel,
+    /// Scan `channels` for another router of the same network, which may
+    /// operate on a different channel (3.6.1.4.2).
+    Channels {
+        /// Channels to scan.
+        channels: core::ops::Range<u8>,
+        /// Scan duration exponent per channel.
+        scan_duration: u8,
+    },
+}
+
 /// Provides an interface between the application object, the device profile and
 /// the APS.
 ///
@@ -239,6 +257,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
     pub fn forget_network(&self) {
         let nib = nib::get_ref();
         nib.update_network_address(|value| *value = 0xffff);
+        nib.update_channel_in_use(|value| *value = 0);
         nib.update_security_material_set(|set| set.clear());
         // the counters are keyed by key sequence number, so they die with the keys
         nib.update_incoming_frame_counters(|set| set.clear());
@@ -480,9 +499,9 @@ impl<M: Mlme> ZigbeeDevice<M> {
     /// network key is obtained from the Trust Center (3.6.10.10, 4.6.3.3.2).
     /// Both keep the Trust Center link key, so neither needs re-commissioning.
     ///
-    /// The remembered parent is addressed first; if it does not answer,
-    /// `channels` are scanned for another router of the same network
-    /// (3.6.1.4.2). On success the end-device timeout is renegotiated
+    /// The remembered parent is addressed first; if it does not answer and
+    /// `scan` names channels, they are scanned for another router of the same
+    /// network (3.6.1.4.2). On success the end-device timeout is renegotiated
     /// (3.6.10.2) and the device announces itself again.
     ///
     /// `extended_pan_id` names the network to return to: a leave zeroes
@@ -491,16 +510,22 @@ impl<M: Mlme> ZigbeeDevice<M> {
     pub async fn rejoin(
         &self,
         extended_pan_id: IeeeAddress,
-        channels: core::ops::Range<u8>,
-        scan_duration: u8,
+        scan: RejoinScan,
     ) -> Result<NlmeJoinConfirm, NetworkError> {
         let capability_information = *nib::get_ref().capability_information();
+        let (scan_channels, scan_duration) = match scan {
+            RejoinScan::CurrentChannel => (0..0, 0),
+            RejoinScan::Channels {
+                channels,
+                scan_duration,
+            } => (channels, scan_duration),
+        };
         let request = |security_enabled| NlmeJoinRequest {
             extended_pan_id,
             rejoin_network: RejoinNetwork::NwkRejoin,
             capability_information,
             security_enabled,
-            scan_channels: channels.clone(),
+            scan_channels: scan_channels.clone(),
             scan_duration,
         };
 

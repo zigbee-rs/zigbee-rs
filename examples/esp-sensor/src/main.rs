@@ -72,9 +72,6 @@ const ZIGBEE_FLASH_RANGE: Range<u32> = 0x3f_0000..0x3f_4000;
 /// replace it with the Extended PAN ID of your own coordinator.
 const EXTENDED_PAN_ID: u64 = 0xabcdef0123456789;
 
-/// Channel to scan on (must match the coordinator's channel).
-const CHANNEL: u8 = 11;
-
 /// Scan duration exponent (beacon order).
 const SCAN_DURATION: u8 = 5;
 
@@ -149,7 +146,7 @@ fn stack_config() -> StackConfig<'static> {
     StackConfig::new(
         NetworkConfig {
             extended_pan_id: IeeeAddress(EXTENDED_PAN_ID),
-            channels: CHANNEL..CHANNEL + 1,
+            channels: NetworkConfig::ALL_CHANNELS,
             scan_duration: SCAN_DURATION,
         },
         DeviceConfig {
@@ -295,7 +292,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         parent,
         nib.panid(),
         *nib.extended_panid(),
-        stack.config().channel(),
+        nib.channel_in_use(),
         nib.update_id()
     );
     if let Some(material) = nib.security_material_set().first() {

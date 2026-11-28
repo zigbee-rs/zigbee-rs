@@ -63,6 +63,7 @@ use zigbee_core::nwk::nlme::management::NlmeNetworkFormationRequest;
 use zigbee_core::nwk::nlme::management::NlmePermitJoiningRequest;
 use zigbee_core::nwk::nlme::management::RejoinNetwork;
 use zigbee_core::security::primitives::HmacAes128Mmo;
+use zigbee_core::zdo::RejoinScan;
 use zigbee_core::zdo::ZigbeeDevice;
 use zigbee_core::zdo::descriptor::NodeDescRsp;
 use zigbee_mac::mlme::MacConfig;
@@ -184,7 +185,9 @@ impl BaseDeviceBehavior {
         // it'd deadlock against rejoin_confirm's write of the same NIB field.
         defmt_or_log::debug!("[BDB] step 4: attempt NWK rejoin");
         let extended_panid = *nib.extended_panid();
-        let confirm = device.rejoin(IeeeAddress(extended_panid), 0..0, 0).await?;
+        let confirm = device
+            .rejoin(IeeeAddress(extended_panid), RejoinScan::CurrentChannel)
+            .await?;
 
         // BDB 7.1 step 5
         if confirm.status == NlmeJoinStatus::Success {
