@@ -141,7 +141,9 @@ impl BaseDeviceBehavior {
             .store(enabled, Ordering::Relaxed);
     }
 
-    fn set_commissioning_status(&self, status: BdbCommissioningStatus) {
+    /// Record the outcome of a commissioning step the application drives
+    /// itself, such as a retried rejoin (BDB 7.1 step 5).
+    pub fn set_commissioning_status(&self, status: BdbCommissioningStatus) {
         *self.bdb_commissioning_status.lock() = status;
     }
 
