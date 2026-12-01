@@ -500,9 +500,9 @@ impl<M: Mlme> ZigbeeDevice<M> {
     /// Both keep the Trust Center link key, so neither needs re-commissioning.
     ///
     /// The remembered parent is addressed first; if it does not answer and
-    /// `scan` names channels, they are scanned for another router of the same
-    /// network (3.6.1.4.2). On success the end-device timeout is renegotiated
-    /// (3.6.10.2) and the device announces itself again.
+    /// `scan` names channels, they are scanned once for another router of the
+    /// same network (3.6.1.4.2). On success the end-device timeout is
+    /// renegotiated (3.6.10.2) and the device announces itself again.
     ///
     /// `extended_pan_id` names the network to return to: a leave zeroes
     /// `nwkExtendedPANId` (3.6.1.10.1), so it cannot always be read back from
@@ -520,19 +520,25 @@ impl<M: Mlme> ZigbeeDevice<M> {
                 scan_duration,
             } => (channels, scan_duration),
         };
-        let request = |security_enabled| NlmeJoinRequest {
+        let request = |security_enabled, scan_channels| NlmeJoinRequest {
             extended_pan_id,
             rejoin_network: RejoinNetwork::NwkRejoin,
             capability_information,
             security_enabled,
-            scan_channels: scan_channels.clone(),
+            scan_channels,
             scan_duration,
         };
 
         defmt_or_log::debug!("[ZDO] secure rejoin, EPID={:?}", extended_pan_id);
-        let confirm = self.nlme.join(request(true)).await;
+        let confirm = self.nlme.join(request(true, scan_channels)).await;
         if confirm.status == NlmeJoinStatus::Success {
             self.finish_rejoin().await?;
+            return Ok(confirm);
+        }
+        // no router of the network answered a beacon request: an unsecured
+        // request finds none either
+        if confirm.status == NlmeJoinStatus::NotPermitted {
+            defmt_or_log::warn!("[ZDO] secure rejoin found no parent");
             return Ok(confirm);
         }
 
@@ -540,7 +546,9 @@ impl<M: Mlme> ZigbeeDevice<M> {
             "[ZDO] secure rejoin failed ({:?}), falling back to trust center rejoin",
             confirm.status
         );
-        let confirm = self.nlme.join(request(false)).await;
+        // the routers found by the secure attempt are tried again without a
+        // second scan
+        let confirm = self.nlme.join(request(false, 0..0)).await;
         if confirm.status != NlmeJoinStatus::Success {
             defmt_or_log::warn!("[ZDO] trust center rejoin failed ({:?})", confirm.status);
             return Ok(confirm);
