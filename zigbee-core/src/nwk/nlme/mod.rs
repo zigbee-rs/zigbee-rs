@@ -899,6 +899,18 @@ where
         Ok(parent.network_address)
     }
 
+    // a parent adopted by a failed rejoin keeps its beacon channel, the one the
+    // radio is tuned to; after a join that field is cleared (3.6.1.4.1.1)
+    fn parent_channel(&self) -> u8 {
+        let table = self.nib().neighbor_table();
+        table
+            .iter()
+            .find(|n| n.relationship == relationship::PARENT)
+            .map(|n| n.logical_channel)
+            .filter(|&channel| channel != 0)
+            .unwrap_or_else(|| self.nib().channel_in_use())
+    }
+
     /// Issue one MLME-POLL to the parent (3.6.6).
     ///
     /// Returns the raw MAC payload length, or `None` when nothing was buffered.
@@ -1593,7 +1605,7 @@ where
         if let Ok(parent) = self.parent_short_address() {
             match self.rejoin_via_parent(parent, &request).await {
                 Ok(response) => {
-                    let channel = self.nib().channel_in_use();
+                    let channel = self.parent_channel();
                     return self.rejoin_confirm(response, &request, channel).await;
                 }
                 Err(status) => {
@@ -1712,6 +1724,8 @@ where
             self.nib()
                 .update_extended_panid(|value| *value = request.extended_pan_id.0);
         }
+        // only a parent that accepted the rejoin moves the device to its channel
+        self.nib().update_channel_in_use(|value| *value = channel);
 
         NlmeJoinConfirm {
             status: NlmeJoinStatus::Success,
@@ -1759,7 +1773,6 @@ where
         }
         nib.update_panid(|value| *value = pan_id);
         nib.update_update_id(|value| *value = update_id);
-        nib.update_channel_in_use(|value| *value = channel);
         self.mac.configure(MacConfig::channel(channel)).await;
 
         Some((parent, channel))
@@ -2578,6 +2591,30 @@ mod tests {
     }
 
     #[test]
+    fn rejoin_through_a_previously_adopted_candidate_moves_to_its_channel() {
+        let mut mac = MockMlme::new();
+        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
+        mac.expect_poll_data().times(1).returning(|_, buf| {
+            let response = encrypted_rejoin_response(0x5678, 0x00);
+            buf[..response.len()].copy_from_slice(&response);
+            Ok((response.len(), 200u8))
+        });
+        mac.expect_configure().times(1).returning(|_| ());
+
+        let (_guard, nlme) = make_nlme(mac);
+        seed_joined_nib(&nlme);
+        // a failed attempt adopted this parent and tuned the radio to it
+        nlme.nib()
+            .update_neighbor_table(|table| table[0].logical_channel = 20);
+
+        let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
+
+        assert_eq!(confirm.status, NlmeJoinStatus::Success);
+        assert_eq!(confirm.channel, 20);
+        assert_eq!(nlme.nib().channel_in_use(), 20);
+    }
+
+    #[test]
     fn rejoin_response_from_receive_path_applies_address_and_signals() {
         // a concurrent receive loop may retrieve the response instead of the
         // rejoin procedure's own poll
@@ -2673,6 +2710,8 @@ mod tests {
         let mut table = StorageVec::new();
         let mut parent = make_neighbor(0xAAAA, 0x0000, 0xDEAD, 200, 0);
         parent.relationship = relationship::PARENT;
+        // association clears the beacon fields (3.6.1.4.1.1)
+        parent.logical_channel = 0;
         table.push(parent).unwrap();
         nib.update_neighbor_table(|value| *value = table);
 
@@ -3324,7 +3363,8 @@ mod tests {
         assert_eq!(adopted, Some((ShortAddress(0x1234), 20)));
         assert_eq!(nlme.parent_short_address().unwrap(), ShortAddress(0x1234));
         assert_eq!(nlme.nib().update_id(), 7);
-        assert_eq!(nlme.nib().channel_in_use(), 20);
+        // persisted only once the candidate accepts the rejoin
+        assert_eq!(nlme.nib().channel_in_use(), 15);
         // the previous parent is demoted: only one entry is the parent
         let table = nlme.nib().neighbor_table();
         assert_eq!(
