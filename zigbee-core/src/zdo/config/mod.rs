@@ -2,8 +2,6 @@
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
-    /// The radio channel to operate on
-    pub radio_channel: u8,
     /// Discovery type
     pub device_discovery_type: DiscoveryType,
     /// The device class

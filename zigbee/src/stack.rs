@@ -17,6 +17,7 @@ use zigbee_core::nwk::nlme::management::NlmeJoinStatus;
 use zigbee_core::storage::NoStorage;
 use zigbee_core::storage::StorageDriver;
 use zigbee_core::zdo::ClusterRequestHandler;
+use zigbee_core::zdo::RejoinScan;
 use zigbee_core::zdo::ZigbeeDevice;
 use zigbee_mac::mlme::Mlme;
 use zigbee_types::ShortAddress;
@@ -269,7 +270,7 @@ where
     /// so it can resume where it left off instead of re-commissioning.
     /// [`Self::run`] and [`Self::commission`] do this for you.
     pub async fn resume(&self) -> bool {
-        let resuming = self.device.nlme().resume(self.config.channel()).await;
+        let resuming = self.device.nlme().resume().await;
         if resuming {
             defmt_or_log::info!(
                 "[APP] resuming on network: addr={:#06x}",
@@ -412,8 +413,10 @@ where
                 .device
                 .rejoin(
                     network.extended_pan_id,
-                    network.channels.clone(),
-                    network.scan_duration,
+                    RejoinScan::Channels {
+                        channels: network.channels.clone(),
+                        scan_duration: network.scan_duration,
+                    },
                 )
                 .await?;
             // on the network, or out of tries
