@@ -84,8 +84,9 @@ pub struct RejoinConfig {
     /// Rejoin attempts, the first one included. `None` never gives the
     /// network up.
     ///
-    /// A finite count ends in steering, which is also what finds a network
-    /// that moved to another channel (BDB 7.1 step 4 scans none).
+    /// Only the first attempt at startup is restricted to the current channel
+    /// (BDB 7.1 step 4); every retry scans the configured channels, finding a
+    /// network that moved channel or PAN id.
     pub attempts: Option<u8>,
     /// Delay before the second attempt, doubling for each further one.
     pub backoff_ms: u32,

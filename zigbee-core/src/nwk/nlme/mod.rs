@@ -830,6 +830,23 @@ where
 
     /// Clear parent information and the negotiated end-device timeout; a
     /// fresh join invalidates both (3.6.1.4.1.1, 3.6.10.2).
+    // optional Table 3-64 fields are not retained after joining (3.6.1.4.1.1)
+    fn forget_discovered_networks(&self) {
+        self.nib().update_neighbor_table(|table| {
+            for neighbor in table.iter_mut() {
+                neighbor.extended_pan_id = IeeeAddress(0);
+                neighbor.logical_channel = 0;
+                neighbor.depth = 0;
+                neighbor.permit_joining = false;
+                neighbor.potential_parent = 0;
+                neighbor.router_capacity = false;
+                neighbor.end_device_capacity = false;
+                neighbor.update_id = 0;
+                neighbor.pan_id = 0xffff;
+            }
+        });
+    }
+
     fn reset_parent_negotiation(&self) {
         let nib = self.nib();
         nib.update_parent_information(|value| *value = 0);
@@ -1488,25 +1505,12 @@ where
                             self.nib()
                                 .update_channel_in_use(|value| *value = parent_channel);
 
-                            // set the relationship field to parent and clear
-                            // optional Table 3-64 fields on all entries, which
-                            // should not be retained after joining
                             // TODO: retain only entries belonging to the joined
                             // network
                             self.nib().update_neighbor_table(|table| {
                                 table[candidate_idx].relationship = relationship::PARENT;
-                                for neighbor in table.iter_mut() {
-                                    neighbor.extended_pan_id = IeeeAddress(0);
-                                    neighbor.logical_channel = 0;
-                                    neighbor.depth = 0;
-                                    neighbor.permit_joining = false;
-                                    neighbor.potential_parent = 0;
-                                    neighbor.router_capacity = false;
-                                    neighbor.end_device_capacity = false;
-                                    neighbor.update_id = 0;
-                                    neighbor.pan_id = 0xffff;
-                                }
                             });
+                            self.forget_discovered_networks();
 
                             return NlmeJoinConfirm {
                                 status: NlmeJoinStatus::Success,
@@ -1556,7 +1560,8 @@ where
     /// the Rejoin Response (3.4.7). The remembered parent is tried first; if
     /// it does not answer, `request.scan_channels` are scanned for another
     /// router of the same network to rejoin through, which may operate on a
-    /// different channel.
+    /// different channel. Without scan channels, the routers of the network
+    /// found by the last discovery are tried instead.
     ///
     /// `request.security_enabled` selects the rejoin flavour: `true` secures
     /// the Rejoin Request with the active network key (Secure Rejoin,
@@ -1602,7 +1607,8 @@ where
         // the remembered parent needs no scan: try it before the discovery
         // below rebuilds the neighbor table from fresh beacons
         let mut last_status = NlmeJoinStatus::InvalidRequest;
-        if let Ok(parent) = self.parent_short_address() {
+        let remembered_parent = self.parent_short_address().ok();
+        if let Some(parent) = remembered_parent {
             match self.rejoin_via_parent(parent, &request).await {
                 Ok(response) => {
                     let channel = self.parent_channel();
@@ -1615,25 +1621,34 @@ where
             }
         }
 
-        if request.scan_channels.is_empty() {
-            return fail(last_status);
+        let scanning = !request.scan_channels.is_empty();
+        if scanning {
+            defmt_or_log::debug!(
+                "[NWK-REJOIN] scanning {:?} for another parent",
+                request.scan_channels
+            );
+            if let Err(e) = self
+                .network_discovery(request.scan_channels.clone(), request.scan_duration)
+                .await
+            {
+                defmt_or_log::warn!("[NWK-REJOIN] scan failed: {:?}", e);
+                return fail(NlmeJoinStatus::MacError);
+            }
         }
 
-        defmt_or_log::debug!(
-            "[NWK-REJOIN] scanning {:?} for another parent",
-            request.scan_channels
-        );
-        if let Err(e) = self
-            .network_discovery(request.scan_channels.clone(), request.scan_duration)
-            .await
-        {
-            defmt_or_log::warn!("[NWK-REJOIN] scan failed: {:?}", e);
-            return fail(NlmeJoinStatus::MacError);
-        }
-
+        // without a scan the table is unchanged, so the remembered parent
+        // already failed
+        let tried = remembered_parent.filter(|_| !scanning);
         let join_as_router = request.capability_information.device_type();
-        let candidates = self.select_rejoin_candidates(request.extended_pan_id, join_as_router);
+        let candidates: heapless::Vec<usize, 16> = self
+            .select_rejoin_candidates(request.extended_pan_id, join_as_router)
+            .into_iter()
+            .filter(|&idx| tried != Some(self.nib().neighbor_table()[idx].network_address))
+            .collect();
         if candidates.is_empty() {
+            if !scanning {
+                return fail(last_status);
+            }
             defmt_or_log::warn!("[NWK-REJOIN] no parent candidate found");
             return fail(NlmeJoinStatus::NotPermitted);
         }
@@ -1717,6 +1732,7 @@ where
         self.mac
             .configure(MacConfig::short_address(response.network_address))
             .await;
+        self.forget_discovered_networks();
         // 3.2.2.13.3: nwkExtendedPANId names the network we are on again. a
         // rejoin request may carry the wildcard 0, which must not erase the
         // EPID the join stored
@@ -3389,6 +3405,41 @@ mod tests {
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
         assert_eq!(confirm.status, NlmeJoinStatus::MacError);
+    }
+
+    #[test]
+    fn rejoin_without_scan_channels_retries_the_discovered_routers() {
+        let mut mac = MockMlme::new();
+        mac.expect_transmit_data()
+            .times(2)
+            .returning(|dest, _| match dest {
+                Address::Short(_, MacShortAddress(0x2222)) => Ok(()),
+                _ => Err(MacError::NoAck),
+            });
+        // no scan_network expectation: a call here would panic the mock
+        mac.expect_poll_data().times(1).returning(|_, buf| {
+            let response = encrypted_rejoin_response(0x5678, 0x00);
+            buf[..response.len()].copy_from_slice(&response);
+            Ok((response.len(), 200u8))
+        });
+        mac.expect_configure().times(2).returning(|_| ());
+
+        let (_guard, nlme) = make_nlme(mac);
+        seed_joined_nib(&nlme);
+        let mut router = make_neighbor(0xAAAA, 0x2222, 0xDEAD, 200, 1);
+        router.logical_channel = 20;
+        nlme.nib().update_neighbor_table(|table| {
+            let _ = table.push(router);
+        });
+
+        let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
+
+        assert_eq!(confirm.status, NlmeJoinStatus::Success);
+        assert_eq!(confirm.channel, 20);
+        assert_eq!(nlme.parent_short_address().unwrap(), ShortAddress(0x2222));
+        // beacon data of the discovery is not retained after the rejoin
+        let table = nlme.nib().neighbor_table();
+        assert!(table.iter().all(|n| n.extended_pan_id == IeeeAddress(0)));
     }
 
     #[test]

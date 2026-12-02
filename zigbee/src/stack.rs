@@ -7,6 +7,7 @@ use core::task::ready;
 
 use embedded_hal_async::delay::DelayNs;
 use zigbee_base_device_behavior::BaseDeviceBehavior;
+use zigbee_base_device_behavior::types::BdbCommissioningStatus;
 use zigbee_core::nwk::frame::command::network_status::NetworkStatusCode;
 use zigbee_core::nwk::nib;
 use zigbee_core::nwk::nlme::KeepaliveMethod;
@@ -380,25 +381,25 @@ where
         &self,
         delay: &mut impl DelayNs,
     ) -> Result<StartupRejoin, NetworkError> {
-        let mut backoff = Backoff::new(self.config.rejoin());
-        loop {
-            // steps 2-3: nothing to rejoin
-            let Some(confirm) = self
-                .bdb
-                .start_initialization_procedure(&self.device, delay)
-                .await?
-            else {
-                return Ok(StartupRejoin::NotOnANetwork);
-            };
-            if confirm.status == NlmeJoinStatus::Success {
-                return Ok(StartupRejoin::Rejoined(confirm));
-            }
-            if !rejoin_may_succeed_later(confirm.status)
-                || !wait_before_retry(confirm.status, &mut backoff, delay).await
-            {
-                return Ok(StartupRejoin::GaveUp(confirm.status));
-            }
+        // steps 2-3: nothing to rejoin
+        let Some(confirm) = self
+            .bdb
+            .start_initialization_procedure(&self.device, delay)
+            .await?
+        else {
+            return Ok(StartupRejoin::NotOnANetwork);
+        };
+
+        // step 5 leaves the retries to the implementation: they scan, so a
+        // network that moved channel or PAN id while the device was off is
+        // found again with the keys it already holds
+        let confirm = self.retry_rejoin(confirm, delay).await?;
+        if confirm.status != NlmeJoinStatus::Success {
+            return Ok(StartupRejoin::GaveUp(confirm.status));
         }
+        self.bdb
+            .set_commissioning_status(BdbCommissioningStatus::Success);
+        Ok(StartupRejoin::Rejoined(confirm))
     }
 
     // 3.6.1.4.2 on the configured schedule
@@ -406,27 +407,37 @@ where
         &self,
         delay: &mut impl DelayNs,
     ) -> Result<NlmeJoinConfirm, NetworkError> {
-        let network = self.config.network();
+        let confirm = self.scanning_rejoin().await?;
+        self.retry_rejoin(confirm, delay).await
+    }
+
+    // retries a failed rejoin until it succeeds, cannot, or the schedule is spent
+    async fn retry_rejoin(
+        &self,
+        mut confirm: NlmeJoinConfirm,
+        delay: &mut impl DelayNs,
+    ) -> Result<NlmeJoinConfirm, NetworkError> {
         let mut backoff = Backoff::new(self.config.rejoin());
-        loop {
-            let confirm = self
-                .device
-                .rejoin(
-                    network.extended_pan_id,
-                    RejoinScan::Channels {
-                        channels: network.channels.clone(),
-                        scan_duration: network.scan_duration,
-                    },
-                )
-                .await?;
-            // on the network, or out of tries
-            if confirm.status == NlmeJoinStatus::Success
-                || !rejoin_may_succeed_later(confirm.status)
-                || !wait_before_retry(confirm.status, &mut backoff, delay).await
-            {
-                return Ok(confirm);
-            }
+        while confirm.status != NlmeJoinStatus::Success
+            && rejoin_may_succeed_later(confirm.status)
+            && wait_before_retry(confirm.status, &mut backoff, delay).await
+        {
+            confirm = self.scanning_rejoin().await?;
         }
+        Ok(confirm)
+    }
+
+    async fn scanning_rejoin(&self) -> Result<NlmeJoinConfirm, NetworkError> {
+        let network = self.config.network();
+        self.device
+            .rejoin(
+                network.extended_pan_id,
+                RejoinScan::Channels {
+                    channels: network.channels.clone(),
+                    scan_duration: network.scan_duration,
+                },
+            )
+            .await
     }
 
     /// Run the receive/dispatch loop forever.
