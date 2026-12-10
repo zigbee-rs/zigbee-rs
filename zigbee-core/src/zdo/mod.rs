@@ -1093,8 +1093,8 @@ impl<M: Mlme> ZigbeeDevice<M> {
         use crate::aps::binding::BindingAddrMode;
         use crate::aps::types::Address;
         use crate::aps::types::SrcEndpoint;
-        use crate::zdo::descriptor::BindReqDestination;
-        use crate::zdo::descriptor::BindStatus;
+        use crate::zdp::descriptor::BindReqDestination;
+        use crate::zdp::descriptor::BindStatus;
 
         let Some(request) = descriptor::parse_bind_req(asdu) else {
             return BindStatus::NotSupported;
