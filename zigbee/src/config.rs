@@ -9,7 +9,7 @@
 
 use zigbee_core::nwk::nib::CapabilityInformation;
 use zigbee_core::zdo::config::DiscoveryType;
-use zigbee_core::zdo::descriptor::DeviceDescriptorConfig;
+use zigbee_core::zdp::descriptor::DeviceDescriptorConfig;
 use zigbee_types::IeeeAddress;
 
 /// The network this device belongs to.
