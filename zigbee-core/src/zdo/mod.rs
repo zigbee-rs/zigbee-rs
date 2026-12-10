@@ -1331,10 +1331,10 @@ mod tests {
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerMode;
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerSourceLevel;
     use crate::apl::descriptors::node_power_descriptor::PowerSource;
-    use crate::zdo::descriptor::DeviceDescriptorConfig;
-    use crate::zdo::descriptor::EndpointDescriptor;
-    use crate::zdo::descriptor::NodeDescriptorConfig;
-    use crate::zdo::descriptor::PowerDescriptorConfig;
+    use crate::zdp::descriptor::DeviceDescriptorConfig;
+    use crate::zdp::descriptor::EndpointDescriptor;
+    use crate::zdp::descriptor::NodeDescriptorConfig;
+    use crate::zdp::descriptor::PowerDescriptorConfig;
 
     // requests naming anything else take the error paths under test
     const OUR_NWK_ADDR: u16 = 0x1234;
