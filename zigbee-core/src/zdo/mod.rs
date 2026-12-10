@@ -8,7 +8,6 @@ use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 
 pub mod config;
-pub mod descriptor;
 pub mod device_annce;
 use zigbee_types::StorageVec;
 use zigbee_types::sync::MultiWaiterEvent;
@@ -45,6 +44,7 @@ use crate::nwk::nlme::management::NlmeLeaveRequest;
 use crate::nwk::nlme::management::NlmeLeaveStatus;
 use crate::nwk::nlme::management::RejoinNetwork;
 use crate::security::SecurityContext;
+use crate::zdp::descriptor;
 
 // number of MAC poll attempts when waiting for the Trust Center to deliver the
 // network key (4.4.10); wide enough to cover the router -> TC -> router

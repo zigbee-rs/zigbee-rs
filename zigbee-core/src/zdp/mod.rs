@@ -15,3 +15,4 @@
 
 pub mod client_services;
 pub mod device_annce;
+pub mod descriptor;
