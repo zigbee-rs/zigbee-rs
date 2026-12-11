@@ -25,10 +25,13 @@ use zigbee::aps::apsde::ApsdeSapConfirmStatus;
 use zigbee::config::StackConfig;
 use zigbee::nwk::nib::CapabilityInformation;
 use zigbee::zdo::config::DiscoveryType;
-use zigbee::zdo::descriptor::DeviceDescriptorConfig;
-use zigbee::zdo::descriptor::EndpointDescriptor;
-use zigbee::zdo::descriptor::NodeDescriptorConfig;
-use zigbee::zdo::descriptor::PowerDescriptorConfig;
+use zigbee::apl::descriptors::DeviceDescriptors;
+use zigbee::apl::descriptors::node_descriptor::FrequencyBands;
+use zigbee::apl::descriptors::node_descriptor::NodeDescriptor;
+use zigbee::apl::descriptors::node_power_descriptor::NodePowerDescriptor;
+use zigbee::apl::descriptors::node_power_descriptor::PowerSources;
+use zigbee::apl::descriptors::simple_descriptor::ClusterList;
+use zigbee::apl::descriptors::simple_descriptor::SimpleDescriptor;
 use zigbee_cluster_library::clusters::general::basic;
 use zigbee_cluster_library::clusters::general::basic::BasicServer;
 use zigbee_cluster_library::clusters::general::identify;
@@ -97,14 +100,14 @@ static INPUT_CLUSTERS: [u16; 3] = [
 static OUTPUT_CLUSTERS: [u16; 0] = [];
 
 /// Endpoints advertised to the network for service discovery.
-static ENDPOINTS: [EndpointDescriptor; 1] = [EndpointDescriptor {
+static ENDPOINTS: [SimpleDescriptor; 1] = [SimpleDescriptor {
     endpoint: SENSOR_ENDPOINT,
     profile_id: profile::HOME_AUTOMATION,
     // HA device id 0x0302: Temperature Sensor.
     device_id: 0x0302,
     device_version: 1,
-    input_clusters: &INPUT_CLUSTERS,
-    output_clusters: &OUTPUT_CLUSTERS,
+    input_clusters: ClusterList::new(&INPUT_CLUSTERS),
+    output_clusters: ClusterList::new(&OUTPUT_CLUSTERS),
 }];
 
 /// Basic cluster identity used by Zigbee2MQTT to resolve the device definition.
@@ -159,22 +162,20 @@ fn stack_config() -> StackConfig<'static> {
             poll_interval_ms: POLL_INTERVAL_MS,
             ..TimingConfig::default()
         },
-        DeviceDescriptorConfig {
-            node: NodeDescriptorConfig {
-                // logical_type and mac_capability_flags come from DeviceConfig
+        DeviceDescriptors {
+            node: NodeDescriptor {
+                // logical_type and mac_capabilities come from DeviceConfig
                 // bit 3: 2400 MHz band.
-                frequency_band: 0x08,
+                frequency_bands: FrequencyBands(0x08),
                 manufacturer_code: 0x1037,
                 maximum_buffer_size: 80,
                 maximum_incoming_transfer_size: 128,
-                server_mask: 0,
                 maximum_outgoing_transfer_size: 128,
-                descriptor_capability_field: 0,
-                ..NodeDescriptorConfig::default()
+                ..NodeDescriptor::default()
             },
-            power: PowerDescriptorConfig {
+            power: NodePowerDescriptor {
                 current_power_mode: CurrentPowerMode::Stimulated,
-                available_power_sources: &[PowerSource::DisposableBattery],
+                available_power_sources: PowerSources::new(&[PowerSource::DisposableBattery]),
                 current_power_source: PowerSource::DisposableBattery,
                 current_power_source_level: CurrentPowerSourceLevel::Full,
             },

@@ -1,15 +1,16 @@
 //! Everything an application configures, in one place.
 //!
 //! The layers below take their own spec-shaped configuration —
-//! `zigbee_core::Config` for the ZDO, `DeviceDescriptorConfig` for the
+//! `zigbee_core::Config` for the ZDO, `DeviceDescriptors` for the
 //! descriptors an interviewer asks for — and several values appear in more than
 //! one of them: the logical device type and the MAC capability byte.
 //! [`StackConfig`] is the single source for those, deriving the per-layer
 //! configuration from it so the copies cannot drift apart.
 
+use zigbee_core::apl::descriptors::DeviceDescriptors;
+use zigbee_core::apl::descriptors::node_descriptor::MacCapabilities;
 use zigbee_core::nwk::nib::CapabilityInformation;
 use zigbee_core::zdo::config::DiscoveryType;
-use zigbee_core::zdo::descriptor::DeviceDescriptorConfig;
 use zigbee_types::IeeeAddress;
 
 /// The network this device belongs to.
@@ -124,7 +125,7 @@ pub struct StackConfig<'a> {
     device: DeviceConfig,
     timing: TimingConfig,
     rejoin: RejoinConfig,
-    descriptors: DeviceDescriptorConfig<'a>,
+    descriptors: DeviceDescriptors<'a>,
 }
 
 impl<'a> StackConfig<'a> {
@@ -135,11 +136,11 @@ impl<'a> StackConfig<'a> {
         network: NetworkConfig,
         device: DeviceConfig,
         timing: TimingConfig,
-        descriptors: DeviceDescriptorConfig<'a>,
+        descriptors: DeviceDescriptors<'a>,
     ) -> Self {
         let mut descriptors = descriptors;
         descriptors.node.logical_type = device.logical_type;
-        descriptors.node.mac_capability_flags = device.capability_information.0;
+        descriptors.node.mac_capabilities = MacCapabilities(device.capability_information.0);
         Self {
             network,
             device,
@@ -177,7 +178,7 @@ impl<'a> StackConfig<'a> {
     }
 
     /// The descriptors served to an interviewer (2.3.2).
-    pub fn descriptors(&self) -> &DeviceDescriptorConfig<'a> {
+    pub fn descriptors(&self) -> &DeviceDescriptors<'a> {
         &self.descriptors
     }
 

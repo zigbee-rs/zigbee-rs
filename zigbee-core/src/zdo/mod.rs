@@ -1,20 +1,26 @@
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::Ordering;
 
+use byte::BytesExt;
+use byte::TryRead;
+use byte::TryWrite;
+
 use config::Config;
 use embedded_hal_async::delay::DelayNs;
 use zigbee_mac::mlme::Mlme;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 
+mod binding;
 pub mod config;
-pub mod descriptor;
-pub mod device_annce;
+mod discovery;
+mod management;
 use zigbee_types::StorageVec;
 use zigbee_types::sync::MultiWaiterEvent;
 use zigbee_types::sync::Signal;
 use zigbee_types::sync::SingleWaiterEvent;
 
+use crate::apl::descriptors::DeviceDescriptors;
 use crate::apl::descriptors::node_descriptor::LogicalType;
 use crate::aps::aib;
 use crate::aps::aib::DeviceKeyPairDescriptor;
@@ -45,6 +51,10 @@ use crate::nwk::nlme::management::NlmeLeaveRequest;
 use crate::nwk::nlme::management::NlmeLeaveStatus;
 use crate::nwk::nlme::management::RejoinNetwork;
 use crate::security::SecurityContext;
+use crate::zdp;
+use crate::zdp::discovery::DescriptorReq;
+use crate::zdp::discovery::DeviceAnnce;
+use crate::zdp::discovery::NodeDescRsp;
 
 // number of MAC poll attempts when waiting for the Trust Center to deliver the
 // network key (4.4.10); wide enough to cover the router -> TC -> router
@@ -89,19 +99,13 @@ pub struct ZigbeeDevice<M> {
     joined: MultiWaiterEvent<MAX_JOIN_WAITERS>,
     // carries an inbound Node_Desc_rsp (2.4.4.2.3) to the procedure that
     // asked for it, e.g. the BDB TC link key exchange
-    node_desc_rsp: Signal<descriptor::NodeDescRsp>,
+    node_desc_rsp: Signal<NodeDescRsp>,
     // set when a leave asked this device to rejoin (3.6.1.10.4 step 1)
     rejoin_requested: SingleWaiterEvent,
 }
 
-// Zigbee Device Profile identifier (endpoint 0)
-const ZDP_PROFILE_ID: u16 = 0x0000;
-const ZDO_ENDPOINT: u8 = 0x00;
-// a ZDP response cluster is its request cluster with this bit set (2.4.4)
-const ZDP_RESPONSE_CLUSTER_FLAG: u16 = 0x8000;
-
-// an endpoint appears at most once in a MatchList (2.4.4.2.7 step 3.b)
-const MAX_MATCHING_ENDPOINTS: usize = 16;
+// largest ZDP request this device sends: Device_annce
+const MAX_ZDP_REQUEST_SIZE: usize = 12;
 
 /// One inbound application-profile request handed to a
 /// [`ClusterRequestHandler`].
@@ -225,9 +229,9 @@ where
 const fn zdp_reply(cluster_id: u16, len: usize) -> ClusterReply {
     ClusterReply {
         cluster_id,
-        profile_id: ZDP_PROFILE_ID,
-        dst_endpoint: ZDO_ENDPOINT,
-        src_endpoint: ZDO_ENDPOINT,
+        profile_id: zdp::PROFILE_ID,
+        dst_endpoint: zdp::ENDPOINT,
+        src_endpoint: zdp::ENDPOINT,
         len,
     }
 }
@@ -473,15 +477,20 @@ impl<M: Mlme> ZigbeeDevice<M> {
     pub fn start_service_discovery(&self) {}
 
     /// Broadcast a ZDO Device_annce (2.4.3.1.11).
-    pub async fn device_annce(&self, annce: device_annce::DeviceAnnce) -> Result<(), NetworkError> {
-        device_annce::broadcast(&self.nlme, &self.apsme, self.next_zdp_seq(), annce).await
+    pub async fn device_annce(&self, annce: DeviceAnnce) -> Result<(), NetworkError> {
+        self.send_zdp_request(
+            ShortAddress::BROADCAST_RX_ON_WHEN_IDLE,
+            zdp::DEVICE_ANNCE,
+            annce,
+        )
+        .await
     }
 
     /// Broadcast a ZDO Device_annce for this device (2.4.3.1.11), announcing
     /// the addresses it holds after a join or rejoin.
     pub async fn announce_self(&self) -> Result<(), NetworkError> {
         let nib = nib::get_ref();
-        let annce = device_annce::DeviceAnnce {
+        let annce = DeviceAnnce {
             nwk_addr: ShortAddress(nib.network_address()),
             ieee_addr: *nib.ieee_address(),
             capability: *nib.capability_information(),
@@ -780,18 +789,50 @@ impl<M: Mlme> ZigbeeDevice<M> {
     /// must be running to deliver it.
     pub async fn node_desc_req(&self, destination: ShortAddress) -> Result<(), NetworkError> {
         self.node_desc_rsp.reset();
+        let request = DescriptorReq {
+            nwk_addr_of_interest: destination,
+        };
+        self.send_zdp_request(destination, zdp::NODE_DESC_REQ, request)
+            .await
+    }
 
-        let mut asdu = [0u8; 3];
-        let len = descriptor::node_desc_req(self.next_zdp_seq(), destination.0, &mut asdu)?;
+    // send a ZDP request from the ZDO endpoint to the ZDO of `destination`,
+    // broadcast for a broadcast address
+    async fn send_zdp_request(
+        &self,
+        destination: ShortAddress,
+        cluster_id: u16,
+        request: impl TryWrite,
+    ) -> Result<(), NetworkError> {
+        let mut asdu = [0u8; MAX_ZDP_REQUEST_SIZE];
+        let offset = &mut 0;
+        asdu.write_with(offset, self.next_zdp_seq(), byte::LE)?;
+        asdu.write_with(offset, request, ())?;
+        let asdu = &asdu[..*offset];
+
+        if destination.0 >= NWK_BROADCAST_ADDRESS_MIN {
+            return self
+                .apsme
+                .broadcast_data(
+                    &self.nlme,
+                    destination,
+                    zdp::ENDPOINT,
+                    cluster_id,
+                    zdp::PROFILE_ID,
+                    zdp::ENDPOINT,
+                    asdu,
+                )
+                .await;
+        }
         self.apsme
             .unicast_data(
                 &self.nlme,
                 destination,
-                ZDO_ENDPOINT,
-                descriptor::NODE_DESC_REQ,
-                ZDP_PROFILE_ID,
-                ZDO_ENDPOINT,
-                &asdu[..len],
+                zdp::ENDPOINT,
+                cluster_id,
+                zdp::PROFILE_ID,
+                zdp::ENDPOINT,
+                asdu,
             )
             .await
     }
@@ -799,7 +840,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
     /// Wait for a Node_Desc_rsp (2.4.4.2.3).
     ///
     /// Bound the wait with an executor timeout.
-    pub async fn wait_node_desc_rsp(&self) -> descriptor::NodeDescRsp {
+    pub async fn wait_node_desc_rsp(&self) -> NodeDescRsp {
         self.node_desc_rsp.wait().await
     }
 
@@ -839,7 +880,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
     /// response is unicast back to the requester.
     pub async fn poll_and_dispatch(
         &self,
-        cfg: &descriptor::DeviceDescriptorConfig<'_>,
+        cfg: &DeviceDescriptors<'_>,
         handler: &impl ClusterRequestHandler,
     ) -> Result<(), NetworkError> {
         let mut rx = [0u8; 256];
@@ -863,7 +904,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
     /// parent.
     pub async fn receive_and_dispatch(
         &self,
-        cfg: &descriptor::DeviceDescriptorConfig<'_>,
+        cfg: &DeviceDescriptors<'_>,
         handler: &impl ClusterRequestHandler,
     ) -> Result<(), NetworkError> {
         let mut rx = [0u8; 256];
@@ -884,7 +925,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
     async fn dispatch(
         &self,
         indication: Option<ApsdeSapIndication<'_>>,
-        cfg: &descriptor::DeviceDescriptorConfig<'_>,
+        cfg: &DeviceDescriptors<'_>,
         handler: &impl ClusterRequestHandler,
     ) -> Result<(), NetworkError> {
         use crate::aps::types::Address;
@@ -930,19 +971,19 @@ impl<M: Mlme> ZigbeeDevice<M> {
             _ => self.nlme.nib().network_address(),
         };
 
-        let response = if profile == ZDP_PROFILE_ID && cluster == descriptor::MGMT_LEAVE_REQ {
+        let response = if profile == zdp::PROFILE_ID && cluster == zdp::MGMT_LEAVE_REQ {
             self.build_mgmt_leave_rsp(indication.asdu, ShortAddress(nwk_dst), &mut out)
                 .map(|(len, request)| {
                     leave_after_reply = request;
-                    zdp_reply(descriptor::MGMT_LEAVE_RSP, len)
+                    zdp_reply(zdp::MGMT_LEAVE_RSP, len)
                 })
-        } else if profile == ZDP_PROFILE_ID && cluster == descriptor::NODE_DESC_RSP {
+        } else if profile == zdp::PROFILE_ID && cluster == zdp::NODE_DESC_RSP {
             // answer to our own Node_Desc_req: hand it to whoever is waiting
-            if let Some(response) = descriptor::parse_node_desc_rsp(indication.asdu) {
+            if let Some((_, response)) = zdp_frame::<NodeDescRsp>(indication.asdu) {
                 self.node_desc_rsp.signal(response);
             }
             None
-        } else if profile == ZDP_PROFILE_ID {
+        } else if profile == zdp::PROFILE_ID {
             self.build_zdp_response(cluster, indication.asdu, nwk_dst, cfg, &mut out)
                 .map(|(rsp_cluster, len)| zdp_reply(rsp_cluster, len))
         } else {
@@ -996,324 +1037,88 @@ impl<M: Mlme> ZigbeeDevice<M> {
         }
         Ok(())
     }
+}
 
-    // answer a Match_Desc_req (2.4.4.2.7) about this device: a broadcast about
-    // another device (step 2.a) or without a match (step 5) stays silent. a
-    // request about another device is answered with INV_REQUESTTYPE by an end
-    // device (step 2.b) and with DEVICE_NOT_FOUND by a router, which keeps no
-    // cached simple descriptors for its children (step 4.b)
-    fn build_match_desc_rsp(
-        &self,
-        asdu: &[u8],
-        nwk_dst: u16,
-        nwk_addr: u16,
-        cfg: &descriptor::DeviceDescriptorConfig<'_>,
-        out: &mut [u8],
-    ) -> Option<(u16, usize)> {
-        let request = descriptor::parse_match_desc_req(asdu)?;
-        let broadcast = nwk_dst >= NWK_BROADCAST_ADDRESS_MIN;
-        let about_us = request.nwk_addr_of_interest == nwk_addr
-            || request.nwk_addr_of_interest >= NWK_BROADCAST_ADDRESS_MIN;
-
-        if !about_us {
-            // an end device answers nothing about another device (step 2.a);
-            // a router still reports DEVICE_NOT_FOUND (step 4.b)
-            if broadcast && cfg.node.logical_type == LogicalType::EndDevice {
-                return None;
-            }
-            let error = Self::discovery_error(cfg);
-            return Some((
-                descriptor::MATCH_DESC_RSP,
-                descriptor::match_desc_rsp_error(request.seq, error, out).ok()?,
-            ));
-        }
-
-        let mut matches = [0u8; MAX_MATCHING_ENDPOINTS];
-        let count = cfg.matching_endpoints(&request, &mut matches);
-        if count == 0 && broadcast {
-            return None;
-        }
-
-        Some((
-            descriptor::MATCH_DESC_RSP,
-            descriptor::match_desc_rsp(request.seq, nwk_addr, &matches[..count], out).ok()?,
-        ))
-    }
-
-    // build a Mgmt_Leave_rsp payload (2.4.4.4.5); returns its length and the
-    // NLME-LEAVE.request to issue once the response has been sent. only a
-    // request naming this device (or the NULL address) is honored — removing
-    // a child requires acting as its parent, which this stack does not support
-    fn build_mgmt_leave_rsp(
-        &self,
-        asdu: &[u8],
-        destination: ShortAddress,
-        out: &mut [u8],
-    ) -> Option<(usize, Option<NlmeLeaveRequest>)> {
-        let request = descriptor::parse_mgmt_leave_req(asdu)?;
-
-        let own_ieee = *self.nlme.nib().ieee_address();
-        let is_self = request.device_address.is_none_or(|addr| addr == own_ieee);
-
-        let (status, leave) = if !is_self {
-            (NlmeLeaveStatus::UnknownDevice, None)
-        } else if !self.nlme.accepts_leave_request(destination, true) {
-            (NlmeLeaveStatus::NotAuthorized, None)
-        } else {
-            (
-                NlmeLeaveStatus::Success,
-                Some(NlmeLeaveRequest {
-                    device_address: None,
-                    remove_children: request.remove_children,
-                    rejoin: request.rejoin,
-                }),
-            )
-        };
-
-        let len =
-            descriptor::mgmt_leave_rsp(request.seq, descriptor::leave_status(status), out).ok()?;
-        Some((len, leave))
-    }
-
-    // apply a ZDP Bind_req or Unbind_req to the binding table (2.4.3.2.2),
-    // returning the status for the response. Only bindings sourced at this
-    // device are accepted: this stack does not keep a binding table cache on
-    // behalf of others
-    fn apply_bind_req(
-        &self,
-        asdu: &[u8],
-        cfg: &descriptor::DeviceDescriptorConfig<'_>,
-        bind: bool,
-    ) -> descriptor::BindStatus {
-        use crate::aps::apsme::ApsmeSap;
-        use crate::aps::apsme::basemgt::ApsmeBindRequest;
-        use crate::aps::apsme::basemgt::ApsmeBindRequestStatus;
-        use crate::aps::apsme::basemgt::ApsmeUnbindRequest;
-        use crate::aps::apsme::basemgt::ApsmeUnbindRequestStatus;
-        use crate::aps::binding::BindingAddrMode;
-        use crate::aps::types::Address;
-        use crate::aps::types::SrcEndpoint;
-        use crate::zdo::descriptor::BindReqDestination;
-        use crate::zdo::descriptor::BindStatus;
-
-        let Some(request) = descriptor::parse_bind_req(asdu) else {
-            return BindStatus::NotSupported;
-        };
-        if request.src_address != *self.nlme.nib().ieee_address() {
-            return BindStatus::NotSupported;
-        }
-        let Ok(src_endpoint) = SrcEndpoint::new(request.src_endpoint) else {
-            return BindStatus::InvalidEndpoint;
-        };
-        if !cfg.supports_endpoint(request.src_endpoint) {
-            return BindStatus::InvalidEndpoint;
-        }
-
-        let (dst_addr_mode, dst_address, dst_endpoint) = match request.destination {
-            BindReqDestination::Device { ieee, endpoint } => {
-                (BindingAddrMode::Device, Address::Extended(ieee.0), endpoint)
-            }
-            BindReqDestination::Group(group) => (BindingAddrMode::Group, Address::Group(group), 0),
-        };
-
-        let bind_request = ApsmeBindRequest {
-            src_address: Address::Extended(request.src_address.0),
-            src_endpoint,
-            cluster_id: request.cluster_id,
-            dst_addr_mode,
-            dst_address,
-            dst_endpoint,
-        };
-
-        if bind {
-            return match self.apsme.bind_request(bind_request).status {
-                ApsmeBindRequestStatus::Success => BindStatus::Success,
-                ApsmeBindRequestStatus::TableFull => BindStatus::TableFull,
-                _ => BindStatus::NotSupported,
-            };
-        }
-
-        let unbind_request = ApsmeUnbindRequest {
-            src_address: bind_request.src_address,
-            src_endpoint: bind_request.src_endpoint,
-            cluster_id: bind_request.cluster_id,
-            dst_addr_mode: bind_request.dst_addr_mode,
-            dst_address: bind_request.dst_address,
-            dst_endpoint: bind_request.dst_endpoint,
-        };
-        match self.apsme.unbind_request(unbind_request).status {
-            ApsmeUnbindRequestStatus::Success => BindStatus::Success,
-            ApsmeUnbindRequestStatus::InvalidBinding => BindStatus::NoEntry,
-            ApsmeUnbindRequestStatus::IllegalRequest => BindStatus::NotSupported,
-        }
-    }
-
-    // the status a discovery request about another device is answered with
-    // (2.4.4.2.7 steps 2.b/4.b): an end device answers for itself only, a
-    // router keeps no cached descriptors for its children
-    fn discovery_error(cfg: &descriptor::DeviceDescriptorConfig<'_>) -> descriptor::DiscoveryError {
-        if cfg.node.logical_type == LogicalType::EndDevice {
-            descriptor::DiscoveryError::InvalidRequestType
-        } else {
-            descriptor::DiscoveryError::DeviceNotFound
-        }
-    }
-
-    // answer an address request (2.4.4.2.1/2.4.4.2.2). only a request naming
-    // this device is answered with its addresses — replying to every lookup
-    // would poison the requester's address map. a broadcast that names another
-    // device stays silent, a unicast reports DEVICE_NOT_FOUND
-    fn build_addr_rsp(
-        &self,
-        cluster: u16,
-        asdu: &[u8],
-        nwk_dst: u16,
-        cfg: &descriptor::DeviceDescriptorConfig<'_>,
-        out: &mut [u8],
-    ) -> Option<(u16, usize)> {
-        let nwk_addr = self.nlme.nib().network_address();
-        let ieee_addr = *self.nlme.nib().ieee_address();
-
-        // the error paths echo the requested addresses, leaving the one this
-        // device cannot resolve unknown
-        let (rsp_cluster, seq, request_type, about_us, asked_ieee, asked_nwk) =
-            if cluster == descriptor::NWK_ADDR_REQ {
-                let request = descriptor::parse_nwk_addr_req(asdu)?;
-                (
-                    descriptor::NWK_ADDR_RSP,
-                    request.seq,
-                    request.request_type,
-                    request.ieee_addr == ieee_addr,
-                    request.ieee_addr,
-                    ShortAddress::default().0,
-                )
-            } else {
-                let request = descriptor::parse_ieee_addr_req(asdu)?;
-                (
-                    descriptor::IEEE_ADDR_RSP,
-                    request.seq,
-                    request.request_type,
-                    request.nwk_addr_of_interest == nwk_addr,
-                    IeeeAddress(u64::MAX),
-                    request.nwk_addr_of_interest,
-                )
-            };
-
-        if !about_us {
-            if nwk_dst >= NWK_BROADCAST_ADDRESS_MIN {
-                return None;
-            }
-            let error = Self::discovery_error(cfg);
-            let len = descriptor::addr_rsp_error(seq, error, asked_ieee, asked_nwk, out).ok()?;
-            return Some((rsp_cluster, len));
-        }
-
-        let extended = match request_type {
-            descriptor::ADDR_REQUEST_SINGLE => false,
-            descriptor::ADDR_REQUEST_EXTENDED => true,
-            _ => {
-                let len = descriptor::addr_rsp_error(
-                    seq,
-                    descriptor::DiscoveryError::InvalidRequestType,
-                    ieee_addr,
-                    nwk_addr,
-                    out,
-                )
-                .ok()?;
-                return Some((rsp_cluster, len));
-            }
-        };
-
-        let len = descriptor::addr_rsp(seq, ieee_addr, nwk_addr, extended, out).ok()?;
-        Some((rsp_cluster, len))
-    }
-
-    // build the ZDP `*_rsp` payload for a discovery request, echoing the
-    // request's transaction sequence number; None for unsupported requests
+impl<M: Mlme> ZigbeeDevice<M> {
+    // build the ZDP response to a request served by this device, echoing the
+    // request's transaction sequence number; None for no response
     fn build_zdp_response(
         &self,
         cluster: u16,
         asdu: &[u8],
         nwk_dst: u16,
-        cfg: &descriptor::DeviceDescriptorConfig<'_>,
+        cfg: &DeviceDescriptors<'_>,
         out: &mut [u8],
     ) -> Option<(u16, usize)> {
-        let seq = *asdu.first()?;
-        let nwk_addr = self.nlme.nib().network_address();
-
-        // a descriptor request naming another device is not answered with our
-        // own descriptors (2.4.4.2.3-2.4.4.2.6)
-        let descriptor_request = matches!(
-            cluster,
-            descriptor::NODE_DESC_REQ
-                | descriptor::POWER_DESC_REQ
-                | descriptor::ACTIVE_EP_REQ
-                | descriptor::SIMPLE_DESC_REQ
-        );
-        if descriptor_request {
-            let addr_of_interest = descriptor::parse_addr_of_interest(asdu)?;
-            if addr_of_interest != nwk_addr {
-                if nwk_dst >= NWK_BROADCAST_ADDRESS_MIN {
-                    return None;
-                }
-                let error = Self::discovery_error(cfg);
-                let rsp_cluster = cluster | ZDP_RESPONSE_CLUSTER_FLAG;
-                // Simple_Desc_rsp and Active_EP_rsp keep their count field on
-                // the error paths (2.4.4.2.5/2.4.4.2.6)
-                let len = match cluster {
-                    descriptor::SIMPLE_DESC_REQ => {
-                        descriptor::simple_desc_rsp_error(seq, error, addr_of_interest, out).ok()?
-                    }
-                    descriptor::ACTIVE_EP_REQ => {
-                        descriptor::active_ep_rsp_error(seq, error, addr_of_interest, out).ok()?
-                    }
-                    _ => {
-                        descriptor::descriptor_rsp_error(seq, error, addr_of_interest, out).ok()?
-                    }
-                };
-                return Some((rsp_cluster, len));
+        let broadcast = nwk_dst >= NWK_BROADCAST_ADDRESS_MIN;
+        match cluster {
+            zdp::NWK_ADDR_REQ => {
+                let (seq, request) = zdp_frame(asdu)?;
+                let response = self.answer_nwk_addr_req(request, broadcast, cfg)?;
+                zdp_response(seq, zdp::NWK_ADDR_RSP, response, out)
             }
+            zdp::IEEE_ADDR_REQ => {
+                let (seq, request) = zdp_frame(asdu)?;
+                let response = self.answer_ieee_addr_req(request, broadcast, cfg)?;
+                zdp_response(seq, zdp::IEEE_ADDR_RSP, response, out)
+            }
+            zdp::NODE_DESC_REQ => {
+                let (seq, request) = zdp_frame(asdu)?;
+                let response = self.answer_node_desc_req(request, broadcast, cfg)?;
+                zdp_response(seq, zdp::NODE_DESC_RSP, response, out)
+            }
+            zdp::POWER_DESC_REQ => {
+                let (seq, request) = zdp_frame(asdu)?;
+                let response = self.answer_power_desc_req(request, broadcast, cfg)?;
+                zdp_response(seq, zdp::POWER_DESC_RSP, response, out)
+            }
+            zdp::SIMPLE_DESC_REQ => {
+                let (seq, request) = zdp_frame(asdu)?;
+                let response = self.answer_simple_desc_req(request, broadcast, cfg)?;
+                zdp_response(seq, zdp::SIMPLE_DESC_RSP, response, out)
+            }
+            zdp::ACTIVE_EP_REQ => {
+                let (seq, request) = zdp_frame(asdu)?;
+                let mut endpoints = [0u8; discovery::MAX_ENDPOINTS];
+                let response =
+                    self.answer_active_ep_req(request, broadcast, cfg, &mut endpoints)?;
+                zdp_response(seq, zdp::ACTIVE_EP_RSP, response, out)
+            }
+            zdp::MATCH_DESC_REQ => {
+                let (seq, request) = zdp_frame(asdu)?;
+                let mut matches = [0u8; discovery::MAX_ENDPOINTS];
+                let response =
+                    self.answer_match_desc_req(&request, broadcast, cfg, &mut matches)?;
+                zdp_response(seq, zdp::MATCH_DESC_RSP, response, out)
+            }
+            zdp::BIND_REQ | zdp::UNBIND_REQ => {
+                let bind = cluster == zdp::BIND_REQ;
+                let (seq, response) = self.answer_bind_req(asdu, cfg, bind)?;
+                zdp_response(seq, cluster | zdp::RESPONSE_CLUSTER_FLAG, response, out)
+            }
+            _ => None,
         }
-
-        let result = match cluster {
-            descriptor::NODE_DESC_REQ => (
-                descriptor::NODE_DESC_RSP,
-                cfg.node_desc_rsp(seq, nwk_addr, out).ok()?,
-            ),
-            descriptor::POWER_DESC_REQ => (
-                descriptor::POWER_DESC_RSP,
-                cfg.power_desc_rsp(seq, nwk_addr, out).ok()?,
-            ),
-            descriptor::MATCH_DESC_REQ => {
-                return self.build_match_desc_rsp(asdu, nwk_dst, nwk_addr, cfg, out);
-            }
-            descriptor::ACTIVE_EP_REQ => (
-                descriptor::ACTIVE_EP_RSP,
-                cfg.active_ep_rsp(seq, nwk_addr, out).ok()?,
-            ),
-            descriptor::SIMPLE_DESC_REQ => {
-                // asdu: seq(1) + NWKAddrOfInterest(2) + endpoint(1)
-                let endpoint = *asdu.get(3)?;
-                (
-                    descriptor::SIMPLE_DESC_RSP,
-                    cfg.simple_desc_rsp(seq, nwk_addr, endpoint, out).ok()?,
-                )
-            }
-            descriptor::IEEE_ADDR_REQ | descriptor::NWK_ADDR_REQ => {
-                return self.build_addr_rsp(cluster, asdu, nwk_dst, cfg, out);
-            }
-            descriptor::BIND_REQ => (
-                descriptor::BIND_RSP,
-                descriptor::bind_rsp(seq, self.apply_bind_req(asdu, cfg, true), out).ok()?,
-            ),
-            descriptor::UNBIND_REQ => (
-                descriptor::UNBIND_RSP,
-                descriptor::bind_rsp(seq, self.apply_bind_req(asdu, cfg, false), out).ok()?,
-            ),
-            _ => return None,
-        };
-        Some(result)
     }
+}
+
+// split a ZDP frame into its transaction sequence number and payload
+fn zdp_frame<'a, T: TryRead<'a, ()>>(asdu: &'a [u8]) -> Option<(u8, T)> {
+    let (&seq, payload) = asdu.split_first()?;
+    let (frame, _) = T::try_read(payload, ()).ok()?;
+    Some((seq, frame))
+}
+
+// write a ZDP response echoing the request's transaction sequence number
+fn zdp_response(
+    seq: u8,
+    cluster_id: u16,
+    frame: impl TryWrite,
+    out: &mut [u8],
+) -> Option<(u16, usize)> {
+    let offset = &mut 0;
+    out.write_with(offset, seq, byte::LE).ok()?;
+    out.write_with(offset, frame, ()).ok()?;
+    Some((cluster_id, *offset))
 }
 
 #[cfg(test)]
@@ -1328,13 +1133,18 @@ mod tests {
     use super::*;
     // NIB and AIB are process-wide singletons
     use crate::TEST_MUTEX;
+    use crate::apl::descriptors::node_descriptor::DescriptorCapabilities;
+    use crate::apl::descriptors::node_descriptor::FrequencyBands;
+    use crate::apl::descriptors::node_descriptor::MacCapabilities;
+    use crate::apl::descriptors::node_descriptor::NodeDescriptor;
+    use crate::apl::descriptors::node_descriptor::ServerMask;
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerMode;
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerSourceLevel;
+    use crate::apl::descriptors::node_power_descriptor::NodePowerDescriptor;
     use crate::apl::descriptors::node_power_descriptor::PowerSource;
-    use crate::zdo::descriptor::DeviceDescriptorConfig;
-    use crate::zdo::descriptor::EndpointDescriptor;
-    use crate::zdo::descriptor::NodeDescriptorConfig;
-    use crate::zdo::descriptor::PowerDescriptorConfig;
+    use crate::apl::descriptors::node_power_descriptor::PowerSources;
+    use crate::apl::descriptors::simple_descriptor::ClusterList;
+    use crate::apl::descriptors::simple_descriptor::SimpleDescriptor;
 
     // requests naming anything else take the error paths under test
     const OUR_NWK_ADDR: u16 = 0x1234;
@@ -1375,40 +1185,39 @@ mod tests {
         }
     }
 
-    // mirrors the fixtures in descriptor::tests
-    const NODE: NodeDescriptorConfig = NodeDescriptorConfig {
+    const NODE: NodeDescriptor = NodeDescriptor {
         logical_type: LogicalType::EndDevice,
-        complex_descriptor_available: false,
-        user_descriptor_available: false,
-        frequency_band: 0x08,
-        mac_capability_flags: 0x88,
+        frequency_bands: FrequencyBands(0x08),
+        mac_capabilities: MacCapabilities(0x88),
         manufacturer_code: 0x1037,
         maximum_buffer_size: 80,
         maximum_incoming_transfer_size: 128,
-        server_mask: 0,
         maximum_outgoing_transfer_size: 128,
-        descriptor_capability_field: 0,
+        complex_descriptor_available: false,
+        user_descriptor_available: false,
+        server_mask: ServerMask(0),
+        descriptor_capabilities: DescriptorCapabilities(0),
     };
 
-    const POWER: PowerDescriptorConfig = PowerDescriptorConfig {
+    const POWER: NodePowerDescriptor = NodePowerDescriptor {
         current_power_mode: CurrentPowerMode::Synchronized,
-        available_power_sources: &[PowerSource::ConstantMainPower],
+        available_power_sources: PowerSources::new(&[PowerSource::ConstantMainPower]),
         current_power_source: PowerSource::ConstantMainPower,
         current_power_source_level: CurrentPowerSourceLevel::Full,
     };
 
-    const ENDPOINTS: [EndpointDescriptor; 1] = [EndpointDescriptor {
+    const ENDPOINTS: [SimpleDescriptor; 1] = [SimpleDescriptor {
         endpoint: 1,
         profile_id: 0x0104,
         device_id: 0x0302,
         device_version: 1,
-        input_clusters: &[0x0000, 0x0402],
-        output_clusters: &[0x0019],
+        input_clusters: ClusterList::new(&[0x0000, 0x0402]),
+        output_clusters: ClusterList::new(&[0x0019]),
     }];
 
-    fn cfg(logical_type: LogicalType) -> DeviceDescriptorConfig<'static> {
-        DeviceDescriptorConfig {
-            node: NodeDescriptorConfig {
+    fn cfg(logical_type: LogicalType) -> DeviceDescriptors<'static> {
+        DeviceDescriptors {
+            node: NodeDescriptor {
                 logical_type,
                 ..NODE
             },
@@ -1455,53 +1264,53 @@ mod tests {
         // 2.4.4.2.3: seq, status, NWKAddrOfInterest and no count field
         let (cluster, len) = router
             .build_zdp_response(
-                descriptor::NODE_DESC_REQ,
+                zdp::NODE_DESC_REQ,
                 &descriptor_req(0x07, OTHER_NWK_ADDR),
                 OUR_NWK_ADDR,
                 &cfg(LogicalType::Router),
                 &mut out,
             )
             .expect("a unicast Node_Desc_req naming another device is answered");
-        assert_eq!(cluster, descriptor::NODE_DESC_RSP);
+        assert_eq!(cluster, zdp::NODE_DESC_RSP);
         assert_eq!(&out[..len], &[0x07, 0x81, 0x99, 0x99]);
 
         // 2.4.4.2.4: same shape
         let (cluster, len) = router
             .build_zdp_response(
-                descriptor::POWER_DESC_REQ,
+                zdp::POWER_DESC_REQ,
                 &descriptor_req(0x08, OTHER_NWK_ADDR),
                 OUR_NWK_ADDR,
                 &cfg(LogicalType::Router),
                 &mut out,
             )
             .expect("a unicast Power_Desc_req naming another device is answered");
-        assert_eq!(cluster, descriptor::POWER_DESC_RSP);
+        assert_eq!(cluster, zdp::POWER_DESC_RSP);
         assert_eq!(&out[..len], &[0x08, 0x81, 0x99, 0x99]);
 
         // 2.4.4.2.5: a zero Length replaces the descriptor
         let (cluster, len) = router
             .build_zdp_response(
-                descriptor::SIMPLE_DESC_REQ,
-                &descriptor_req(0x09, OTHER_NWK_ADDR),
+                zdp::SIMPLE_DESC_REQ,
+                &[0x09, 0x99, 0x99, 0x01],
                 OUR_NWK_ADDR,
                 &cfg(LogicalType::Router),
                 &mut out,
             )
             .expect("a unicast Simple_Desc_req naming another device is answered");
-        assert_eq!(cluster, descriptor::SIMPLE_DESC_RSP);
+        assert_eq!(cluster, zdp::SIMPLE_DESC_RSP);
         assert_eq!(&out[..len], &[0x09, 0x81, 0x99, 0x99, 0x00]);
 
         // 2.4.4.2.6: ActiveEPCount is set to 0 and only ActiveEPList omitted
         let (cluster, len) = router
             .build_zdp_response(
-                descriptor::ACTIVE_EP_REQ,
+                zdp::ACTIVE_EP_REQ,
                 &descriptor_req(0x0a, OTHER_NWK_ADDR),
                 OUR_NWK_ADDR,
                 &cfg(LogicalType::Router),
                 &mut out,
             )
             .expect("a unicast Active_EP_req naming another device is answered");
-        assert_eq!(cluster, descriptor::ACTIVE_EP_RSP);
+        assert_eq!(cluster, zdp::ACTIVE_EP_RSP);
         assert_eq!(
             &out[..len],
             &[0x0a, 0x81, 0x99, 0x99, 0x00],
@@ -1540,14 +1349,14 @@ mod tests {
 
         let (cluster, len) = end_device
             .build_zdp_response(
-                descriptor::ACTIVE_EP_REQ,
+                zdp::ACTIVE_EP_REQ,
                 &descriptor_req(0x0b, OTHER_NWK_ADDR),
                 OUR_NWK_ADDR,
                 &cfg(LogicalType::EndDevice),
                 &mut out,
             )
             .expect("a unicast Active_EP_req naming another device is answered");
-        assert_eq!(cluster, descriptor::ACTIVE_EP_RSP);
+        assert_eq!(cluster, zdp::ACTIVE_EP_RSP);
         assert_eq!(
             &out[..len],
             &[0x0b, 0x80, 0x99, 0x99, 0x00],
