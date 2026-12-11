@@ -6,216 +6,177 @@
 //! contained in this node. The simple descriptor is  mandatory for each
 //! endpoint present in the node.
 
+use byte::BytesExt;
+use byte::TryRead;
+use byte::TryWrite;
 use zigbee_macros::impl_byte;
 
-type ApplicationClusterList<'a> = &'a [u8];
+const CLUSTER_ID_SIZE: usize = 2;
 
 impl_byte! {
+    /// The simple descriptor of one endpoint (2.3.2.5).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     pub struct SimpleDescriptor<'a> {
-        endpoint: u8,
-        application_profile_identifier: u16,
-        application_device_identifier: u16,
-        application_device_version: u8,
-        application_input_cluster_count: u8,
-        #[ctx = byte::ctx::Bytes::Len(application_input_cluster_count as usize)]
-        #[ctx_write = ()]
-        application_input_cluster_list: ApplicationClusterList<'a>,
-        application_output_cluster_count: u8,
-        #[ctx = byte::ctx::Bytes::Len(application_output_cluster_count as usize)]
-        #[ctx_write = ()]
-        application_output_cluster_list: ApplicationClusterList<'a>,
+        /// Endpoint within the node.
+        pub endpoint: u8,
+        /// Application profile supported on the endpoint.
+        pub profile_id: u16,
+        /// Device description supported on the endpoint.
+        pub device_id: u16,
+        /// Version of the device description.
+        pub device_version: u8,
+        /// Input (server) clusters supported on the endpoint.
+        pub input_clusters: ClusterList<'a>,
+        /// Output (client) clusters supported on the endpoint.
+        pub output_clusters: ClusterList<'a>,
+    }
+}
+
+impl SimpleDescriptor<'_> {
+    /// Serialized length in octets.
+    pub fn size(&self) -> usize {
+        // endpoint, profile, device id, version
+        6 + self.input_clusters.size() + self.output_clusters.size()
+    }
+}
+
+/// A cluster count followed by that many cluster identifiers, as carried by
+/// simple descriptors and Match_Desc_req (2.3.2.5.6-2.3.2.5.9).
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ClusterList<'a>(Clusters<'a>);
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum Clusters<'a> {
+    Ids(&'a [u16]),
+    // little-endian identifiers as received
+    Encoded(&'a [u8]),
+}
+
+impl<'a> ClusterList<'a> {
+    /// The list of `ids`.
+    pub const fn new(ids: &'a [u16]) -> Self {
+        Self(Clusters::Ids(ids))
+    }
+
+    /// Number of clusters.
+    pub const fn len(&self) -> usize {
+        match self.0 {
+            Clusters::Ids(ids) => ids.len(),
+            Clusters::Encoded(bytes) => bytes.len() / CLUSTER_ID_SIZE,
+        }
+    }
+
+    /// Whether the list is empty.
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The cluster identifiers.
+    pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    /// Whether `cluster_id` is in the list.
+    pub fn contains(&self, cluster_id: u16) -> bool {
+        self.iter().any(|id| id == cluster_id)
+    }
+
+    fn get(&self, index: usize) -> Option<u16> {
+        match self.0 {
+            Clusters::Ids(ids) => ids.get(index).copied(),
+            Clusters::Encoded(bytes) => bytes
+                .as_chunks::<CLUSTER_ID_SIZE>()
+                .0
+                .get(index)
+                .copied()
+                .map(u16::from_le_bytes),
+        }
+    }
+
+    fn size(&self) -> usize {
+        1 + self.len() * CLUSTER_ID_SIZE
+    }
+}
+
+impl PartialEq for ClusterList<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for ClusterList<'_> {}
+
+impl<'a, C: Default> TryRead<'a, C> for ClusterList<'a> {
+    fn try_read(bytes: &'a [u8], _: C) -> byte::Result<(Self, usize)> {
+        let offset = &mut 0;
+        let count: u8 = bytes.read_with(offset, byte::LE)?;
+        let ids: &[u8] = bytes.read_with(
+            offset,
+            byte::ctx::Bytes::Len(usize::from(count) * CLUSTER_ID_SIZE),
+        )?;
+        Ok((Self(Clusters::Encoded(ids)), *offset))
+    }
+}
+
+impl<C: Default> TryWrite<C> for ClusterList<'_> {
+    fn try_write(self, bytes: &mut [u8], _: C) -> byte::Result<usize> {
+        let offset = &mut 0;
+        let count = u8::try_from(self.len()).map_err(|_| byte::Error::BadInput {
+            err: "more than 255 clusters",
+        })?;
+        bytes.write_with(offset, count, byte::LE)?;
+        for id in self.iter() {
+            bytes.write_with(offset, id, byte::LE)?;
+        }
+        Ok(*offset)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use byte::TryRead;
-    use byte::TryWrite;
-
     use super::*;
 
-    const APPLICATION_INPUT_CLUSTER_COUNT: u8 = 15;
-    const APPLICATION_OUTPUT_CLUSTER_COUNT: u8 = 9;
+    const BYTES: [u8; 15] = [
+        0x2A, // endpoint
+        0x7B, 0x00, // profile id
+        0xC8, 0x01, // device id
+        0x05, // device version
+        0x02, 0x00, 0x00, 0x02, 0x04, // input count + clusters
+        0x01, 0x19, 0x00, // output count + clusters
+        0xFF, // trailing byte not part of the descriptor
+    ];
 
     #[test]
-    fn creating_simple_descriptor_with_input_and_output_cluster_list_should_succeed() {
-        let bytes = [
-            0x2A, 0x7B, 0x00, 0xC8, 0x01, 0x05, 0x0F, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-            0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x09, 0x02, 0x03, 0x04, 0x05, 0x06,
-            0x07, 0x08, 0x09, 0x0A,
-        ];
+    fn simple_descriptor_round_trips() {
+        let (descriptor, len) = SimpleDescriptor::try_read(&BYTES, ()).unwrap();
 
-        let simple_descriptor = SimpleDescriptor::try_read(&bytes, ()).unwrap().0;
-
-        assert_eq!(simple_descriptor.endpoint, 42);
-        assert_eq!(simple_descriptor.application_profile_identifier, 123);
-        assert_eq!(simple_descriptor.application_device_identifier, 456);
-        assert_eq!(simple_descriptor.application_device_version, 5);
+        assert_eq!(len, 14);
+        assert_eq!(descriptor.size(), 14);
+        assert_eq!(descriptor.endpoint, 42);
+        assert_eq!(descriptor.profile_id, 123);
+        assert_eq!(descriptor.device_id, 456);
+        assert_eq!(descriptor.device_version, 5);
         assert_eq!(
-            simple_descriptor.application_input_cluster_count,
-            APPLICATION_INPUT_CLUSTER_COUNT
+            descriptor.input_clusters,
+            ClusterList::new(&[0x0000, 0x0402])
         );
-        assert!(!simple_descriptor.application_input_cluster_list.is_empty());
-        for i in 0..APPLICATION_INPUT_CLUSTER_COUNT {
-            assert_eq!(
-                simple_descriptor.application_input_cluster_list[i as usize],
-                (i + 1)
-            );
-        }
-        assert_eq!(
-            simple_descriptor.application_output_cluster_count,
-            APPLICATION_OUTPUT_CLUSTER_COUNT
-        );
-        assert!(!simple_descriptor.application_output_cluster_list.is_empty());
-        for i in 0..APPLICATION_OUTPUT_CLUSTER_COUNT {
-            assert_eq!(
-                simple_descriptor.application_output_cluster_list[i as usize],
-                (i + 2)
-            );
-        }
-    }
+        assert_eq!(descriptor.output_clusters, ClusterList::new(&[0x0019]));
 
-    #[test]
-    fn creating_simple_descriptor_with_only_input_list_should_succeed() {
-        let bytes = [
-            0x2A, 0x7B, 0x00, 0xC8, 0x01, 0x05, 0x0F, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-            0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00,
-        ];
-
-        let simple_descriptor = SimpleDescriptor::try_read(&bytes, ()).unwrap().0;
-
-        assert_eq!(simple_descriptor.endpoint, 42);
-        assert_eq!(simple_descriptor.application_profile_identifier, 123);
-        assert_eq!(simple_descriptor.application_device_identifier, 456);
-        assert_eq!(simple_descriptor.application_device_version, 5);
-        assert_eq!(
-            simple_descriptor.application_input_cluster_count,
-            APPLICATION_INPUT_CLUSTER_COUNT
-        );
-        assert!(!simple_descriptor.application_input_cluster_list.is_empty());
-        for i in 0..APPLICATION_INPUT_CLUSTER_COUNT {
-            assert_eq!(
-                simple_descriptor.application_input_cluster_list[i as usize],
-                (i + 1)
-            );
-        }
-        assert_eq!(simple_descriptor.application_output_cluster_count, 0);
-        assert!(simple_descriptor.application_output_cluster_list.is_empty());
-    }
-
-    #[test]
-    fn creating_simple_descriptor_with_only_output_list_should_succeed() {
-        let bytes = [
-            0x2A, 0x7B, 0x00, 0xC8, 0x01, 0x05, 0x00, 0x09, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-            0x08, 0x09, 0x0A,
-        ];
-
-        let simple_descriptor = SimpleDescriptor::try_read(&bytes, ()).unwrap().0;
-
-        assert_eq!(simple_descriptor.endpoint, 42);
-        assert_eq!(simple_descriptor.application_profile_identifier, 123);
-        assert_eq!(simple_descriptor.application_device_identifier, 456);
-        assert_eq!(simple_descriptor.application_device_version, 5);
-        assert_eq!(simple_descriptor.application_input_cluster_count, 0);
-        assert!(simple_descriptor.application_input_cluster_list.is_empty());
-        assert_eq!(
-            simple_descriptor.application_output_cluster_count,
-            APPLICATION_OUTPUT_CLUSTER_COUNT
-        );
-        assert!(!simple_descriptor.application_output_cluster_list.is_empty());
-        for i in 0..APPLICATION_OUTPUT_CLUSTER_COUNT {
-            assert_eq!(
-                simple_descriptor.application_output_cluster_list[i as usize],
-                (i + 2)
-            );
-        }
-    }
-
-    #[test]
-    fn writing_simple_descriptor_with_input_and_output_cluster_list_should_succeed() {
-        let application_input_cluster_list = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F,
-        ];
-        let application_output_cluster_list =
-            [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A];
-
-        let simple_descriptor = SimpleDescriptor {
-            endpoint: 42,
-            application_profile_identifier: 123,
-            application_device_identifier: 456,
-            application_device_version: 5,
-            application_input_cluster_count: 15,
-            application_input_cluster_list: &application_input_cluster_list,
-            application_output_cluster_count: 9,
-            application_output_cluster_list: &application_output_cluster_list,
+        let configured = SimpleDescriptor {
+            input_clusters: ClusterList::new(&[0x0000, 0x0402]),
+            output_clusters: ClusterList::new(&[0x0019]),
+            ..descriptor
         };
-        let mut bytes: [u8; 32] = [0; 32];
-
-        let bytes_written = simple_descriptor.try_write(&mut bytes, ()).unwrap();
-
-        let expected_bytes = [
-            0x2A, 0x7B, 0x00, 0xC8, 0x01, 0x05, 0x0F, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-            0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x09, 0x02, 0x03, 0x04, 0x05, 0x06,
-            0x07, 0x08, 0x09, 0x0A,
-        ];
-
-        assert_eq!(bytes_written, 32);
-        assert_eq!(expected_bytes, bytes);
+        let mut out = [0u8; 14];
+        assert_eq!(configured.try_write(&mut out, ()).unwrap(), 14);
+        assert_eq!(out, BYTES[..14]);
     }
 
     #[test]
-    fn writting_simple_descriptor_with_only_input_list_should_succeed() {
-        let application_input_cluster_list = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F,
-        ];
-        let simple_descriptor = SimpleDescriptor {
-            endpoint: 42,
-            application_profile_identifier: 123,
-            application_device_identifier: 456,
-            application_device_version: 5,
-            application_input_cluster_count: 15,
-            application_input_cluster_list: &application_input_cluster_list,
-            application_output_cluster_count: 0,
-            application_output_cluster_list: &[],
-        };
-        let mut bytes: [u8; 23] = [0; 23];
-
-        let bytes_written = simple_descriptor.try_write(&mut bytes, ()).unwrap();
-
-        let expected_bytes = [
-            0x2A, 0x7B, 0x00, 0xC8, 0x01, 0x05, 0x0F, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-            0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x00,
-        ];
-        assert_eq!(bytes_written, 23);
-        assert_eq!(expected_bytes, bytes);
-    }
-
-    #[test]
-    fn writting_simple_descriptor_with_only_output_list_should_succeed() {
-        let application_output_cluster_list =
-            [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A];
-
-        let simple_descriptor = SimpleDescriptor {
-            endpoint: 42,
-            application_profile_identifier: 123,
-            application_device_identifier: 456,
-            application_device_version: 5,
-            application_input_cluster_count: 0,
-            application_input_cluster_list: &[],
-            application_output_cluster_count: 9,
-            application_output_cluster_list: &application_output_cluster_list,
-        };
-        let mut bytes: [u8; 17] = [0; 17];
-
-        let bytes_written = simple_descriptor.try_write(&mut bytes, ()).unwrap();
-
-        let expected_bytes = [
-            0x2A, 0x7B, 0x00, 0xC8, 0x01, 0x05, 0x00, 0x09, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-            0x08, 0x09, 0x0A,
-        ];
-        assert_eq!(bytes_written, 17);
-        assert_eq!(expected_bytes, bytes);
+    fn a_cluster_count_past_the_end_is_rejected() {
+        assert!(ClusterList::try_read(&[0x02, 0x00, 0x00, 0x02], ()).is_err());
     }
 }
