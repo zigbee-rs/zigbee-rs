@@ -8,67 +8,70 @@
 
 use byte::BytesExt;
 use byte::TryRead;
+use byte::TryWrite;
 use zigbee_macros::impl_byte;
-
-const NODE_POWER_DESCRIPTOR_SIZE: usize = 2;
 
 // every node power descriptor field is 4 bits wide
 const NIBBLE: u8 = 0b1111;
 
-#[derive(Debug)]
+/// The node power descriptor (2.3.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct NodePowerDescriptor<'a> {
-    bytes: &'a [u8],
+pub struct NodePowerDescriptor {
+    /// Sleep/power-saving mode.
+    pub current_power_mode: CurrentPowerMode,
+    /// The power sources present on the node.
+    pub available_power_sources: PowerSources,
+    /// The source currently in use.
+    pub current_power_source: PowerSource,
+    /// Charge level of that source.
+    pub current_power_source_level: CurrentPowerSourceLevel,
 }
 
-impl<'a> TryRead<'a, byte::ctx::Endian> for NodePowerDescriptor<'a> {
-    fn try_read(bytes: &'a [u8], endian: byte::ctx::Endian) -> byte::Result<(Self, usize)> {
+impl<C: Default> TryRead<'_, C> for NodePowerDescriptor {
+    fn try_read(bytes: &[u8], _: C) -> byte::Result<(Self, usize)> {
         let offset = &mut 0;
+        let modes: u8 = bytes.read_with(offset, byte::LE)?;
+        let source: u8 = bytes.read_with(offset, byte::LE)?;
+        let descriptor = Self {
+            current_power_mode: CurrentPowerMode::try_read(&[modes & NIBBLE], ())?.0,
+            available_power_sources: PowerSources(modes >> 4),
+            current_power_source: PowerSource::try_read(&[source & NIBBLE], ())?.0,
+            current_power_source_level: CurrentPowerSourceLevel::try_read(&[source >> 4], ())?.0,
+        };
 
-        let byte: u8 = bytes.read_with(offset, endian)?;
-        let available_power_sources = byte >> 4;
-
-        let byte: u8 = bytes.read_with(offset, endian)?;
-        let current_power_source = PowerSource::try_read(&[byte & NIBBLE], ()).unwrap().0;
-
-        if let PowerSource::Reserved(_) = current_power_source {
+        if let PowerSource::Reserved(_) = descriptor.current_power_source {
             return Err(byte::Error::BadInput {
                 err: "CurrentPowerSourceNotAvailable: No curent power source set",
             });
         }
-
-        if available_power_sources & current_power_source.bits() != 0 {
-            Ok((NodePowerDescriptor { bytes }, *offset))
-        } else {
-            Err(byte::Error::BadInput {
+        if !descriptor
+            .available_power_sources
+            .supports(descriptor.current_power_source)
+        {
+            return Err(byte::Error::BadInput {
                 err: "CurrentPowerSourceNotAvailable: Current power source not in available power sources",
-            })
+            });
         }
+        Ok((descriptor, *offset))
     }
 }
 
-impl NodePowerDescriptor<'_> {
-    fn current_power_mode(&self) -> CurrentPowerMode {
-        CurrentPowerMode::try_read(&[self.bytes[0] & NIBBLE], ())
-            .unwrap()
-            .0
-    }
-
-    /// Whether the node declares `power_source` as available (2.3.2.4.2).
-    pub fn supports(&self, power_source: PowerSource) -> bool {
-        (self.bytes[0] >> 4) & power_source.bits() != 0
-    }
-
-    fn current_power_source(&self) -> PowerSource {
-        PowerSource::try_read(&[self.bytes[1] & NIBBLE], ())
-            .unwrap()
-            .0
-    }
-
-    fn current_power_source_level(&self) -> CurrentPowerSourceLevel {
-        CurrentPowerSourceLevel::try_read(&[self.bytes[1] >> 4], ())
-            .unwrap()
-            .0
+impl<C: Default> TryWrite<C> for NodePowerDescriptor {
+    // each octet holds the earlier-transmitted field in its low nibble
+    fn try_write(self, bytes: &mut [u8], _: C) -> byte::Result<usize> {
+        let offset = &mut 0;
+        bytes.write_with(
+            offset,
+            self.current_power_mode.bits() | (self.available_power_sources.0 << 4),
+            byte::LE,
+        )?;
+        bytes.write_with(
+            offset,
+            self.current_power_source.bits() | (self.current_power_source_level.bits() << 4),
+            byte::LE,
+        )?;
+        Ok(*offset)
     }
 }
 
@@ -127,16 +130,29 @@ impl PowerSource {
             Self::Reserved(bits) => bits & NIBBLE,
         }
     }
+}
 
-    /// The 4-bit field value covering every source in `sources`.
-    pub const fn bitmap(sources: &[Self]) -> u8 {
+/// Available power sources field (2.3.2.4.2): the set of [`PowerSource`]s
+/// present on the node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PowerSources(u8);
+
+impl PowerSources {
+    /// The set of `sources`.
+    pub const fn new(sources: &[PowerSource]) -> Self {
         let mut bits = 0;
         let mut i = 0;
         while i < sources.len() {
             bits |= sources[i].bits();
             i += 1;
         }
-        bits
+        Self(bits)
+    }
+
+    /// Whether `source` is in the set.
+    pub const fn supports(self, source: PowerSource) -> bool {
+        self.0 & source.bits() != 0
     }
 }
 
@@ -176,33 +192,35 @@ mod tests {
     fn creating_node_power_descriptor_should_succeed() {
         let bytes: [u8; 2] = [0x50, 0x84];
 
-        let node_power_descriptor = NodePowerDescriptor::try_read(&bytes, byte::LE);
+        let node_power_descriptor = NodePowerDescriptor::try_read(&bytes, ()).unwrap().0;
 
-        assert!(node_power_descriptor.is_ok());
-        let node_power_descriptor = node_power_descriptor.unwrap().0;
         assert_eq!(
-            node_power_descriptor.current_power_mode(),
+            node_power_descriptor.current_power_mode,
             CurrentPowerMode::Synchronized
         );
-        assert!(node_power_descriptor.supports(PowerSource::DisposableBattery));
-        assert!(node_power_descriptor.supports(PowerSource::ConstantMainPower));
-        assert!(!node_power_descriptor.supports(PowerSource::RechargeableBattery));
+        let available = node_power_descriptor.available_power_sources;
+        assert!(available.supports(PowerSource::DisposableBattery));
+        assert!(available.supports(PowerSource::ConstantMainPower));
+        assert!(!available.supports(PowerSource::RechargeableBattery));
         assert_eq!(
-            node_power_descriptor.current_power_source(),
+            node_power_descriptor.current_power_source,
             PowerSource::DisposableBattery
         );
         assert_eq!(
-            node_power_descriptor.current_power_source_level(),
+            node_power_descriptor.current_power_source_level,
             CurrentPowerSourceLevel::TwoThirds
         );
+
+        let mut out = [0u8; 2];
+        node_power_descriptor.try_write(&mut out, ()).unwrap();
+        assert_eq!(out, bytes);
     }
 
     #[test]
     fn creating_node_power_descriptor_should_fail() {
         let bytes: [u8; 2] = [0x50, 0x82];
 
-        let node_power_descriptor = NodePowerDescriptor::try_read(&bytes, byte::LE);
-        assert!(node_power_descriptor.is_err());
+        let node_power_descriptor = NodePowerDescriptor::try_read(&bytes, ());
         assert_eq!(
             node_power_descriptor.unwrap_err(),
             byte::Error::BadInput {
