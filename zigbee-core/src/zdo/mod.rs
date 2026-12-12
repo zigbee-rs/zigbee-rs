@@ -8,7 +8,6 @@ use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 
 pub mod config;
-pub mod descriptor;
 pub mod device_annce;
 use zigbee_types::StorageVec;
 use zigbee_types::sync::MultiWaiterEvent;
@@ -45,6 +44,7 @@ use crate::nwk::nlme::management::NlmeLeaveRequest;
 use crate::nwk::nlme::management::NlmeLeaveStatus;
 use crate::nwk::nlme::management::RejoinNetwork;
 use crate::security::SecurityContext;
+use crate::zdp::descriptor;
 
 // number of MAC poll attempts when waiting for the Trust Center to deliver the
 // network key (4.4.10); wide enough to cover the router -> TC -> router
@@ -1093,8 +1093,8 @@ impl<M: Mlme> ZigbeeDevice<M> {
         use crate::aps::binding::BindingAddrMode;
         use crate::aps::types::Address;
         use crate::aps::types::SrcEndpoint;
-        use crate::zdo::descriptor::BindReqDestination;
-        use crate::zdo::descriptor::BindStatus;
+        use crate::zdp::descriptor::BindReqDestination;
+        use crate::zdp::descriptor::BindStatus;
 
         let Some(request) = descriptor::parse_bind_req(asdu) else {
             return BindStatus::NotSupported;
@@ -1331,10 +1331,10 @@ mod tests {
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerMode;
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerSourceLevel;
     use crate::apl::descriptors::node_power_descriptor::PowerSource;
-    use crate::zdo::descriptor::DeviceDescriptorConfig;
-    use crate::zdo::descriptor::EndpointDescriptor;
-    use crate::zdo::descriptor::NodeDescriptorConfig;
-    use crate::zdo::descriptor::PowerDescriptorConfig;
+    use crate::zdp::descriptor::DeviceDescriptorConfig;
+    use crate::zdp::descriptor::EndpointDescriptor;
+    use crate::zdp::descriptor::NodeDescriptorConfig;
+    use crate::zdp::descriptor::PowerDescriptorConfig;
 
     // requests naming anything else take the error paths under test
     const OUR_NWK_ADDR: u16 = 0x1234;

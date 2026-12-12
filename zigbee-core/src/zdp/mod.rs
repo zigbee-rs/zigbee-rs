@@ -14,4 +14,5 @@
 //! * Network Management Overview
 
 pub mod client_services;
+pub mod descriptor;
 pub mod device_annce;
