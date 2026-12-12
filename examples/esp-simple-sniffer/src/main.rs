@@ -22,7 +22,8 @@ fn main() -> ! {
 
     zigbee_core::nwk::nib::init();
     zigbee_core::aps::aib::init();
-    let mut ieee802154 = Ieee802154::new(peripherals.IEEE802154);
+    let mut ieee802154 = Ieee802154::new(peripherals.IEEE802154)
+        .expect("failed to initialize IEEE 802.15.4");
 
     ieee802154.set_config(Config {
         channel: 11,
