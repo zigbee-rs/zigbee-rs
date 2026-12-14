@@ -94,7 +94,7 @@ pub trait ZclSender {
     }
 }
 
-impl<M: Mlme> ZclSender for ZigbeeDevice<M> {
+impl<M: Mlme, D: DelayNs + Clone> ZclSender for ZigbeeDevice<M, D> {
     async fn send_zcl_unicast(
         &self,
         addressing: ZclUnicast,

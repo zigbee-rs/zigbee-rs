@@ -58,30 +58,34 @@ pub enum StackStopped {
 /// Build it once, keep it alive for the program (a `StaticCell` does), and
 /// spawn [`Self::run`] in a task; every other task borrows the same instance
 /// to talk to the network.
-pub struct Stack<'d, M, H, S = NoStorage> {
-    device: ZigbeeDevice<M>,
+pub struct Stack<'d, M, D, H, S = NoStorage> {
+    device: ZigbeeDevice<M, D>,
+    delay: D,
     config: StackConfig<'d>,
     handler: H,
     storage: S,
     bdb: BaseDeviceBehavior,
 }
 
-impl<'d, M, H, S> Stack<'d, M, H, S>
+impl<'d, M, D, H, S> Stack<'d, M, D, H, S>
 where
     M: Mlme,
+    D: DelayNs + Clone,
     H: ClusterRequestHandler,
     S: StorageDriver,
 {
-    /// Build the stack on top of a MAC.
+    /// Build the stack on top of a MAC, with `delay` timing everything the
+    /// stack waits for.
     ///
     /// The information bases must already be restored (`zigbee_core::storage`),
     /// because the NWK layer reads them here.
-    pub fn new(mac: M, config: StackConfig<'d>, handler: H, storage: S) -> Self {
-        let device = ZigbeeDevice::new(config.zdo(), Nlme::new(mac));
+    pub fn new(mac: M, delay: D, config: StackConfig<'d>, handler: H, storage: S) -> Self {
+        let device = ZigbeeDevice::new(config.zdo(), Nlme::new(mac, delay.clone()));
         let bdb = BaseDeviceBehavior::new(config.zdo());
         bdb.set_tc_link_key_exchange(config.device().tc_link_key_exchange);
         Self {
             device,
+            delay,
             config,
             handler,
             storage,
@@ -100,10 +104,10 @@ where
     /// the caller can decide between re-commissioning and a reset; use
     /// [`Self::wait_until_joined`] to learn when the device is on the network
     /// instead of waiting for this.
-    pub async fn run<D: DelayNs + Clone>(&self, delay: D) -> StackStopped {
+    pub async fn run(&self) -> StackStopped {
         self.resume().await;
-        let mut rx_delay = delay.clone();
-        let mut main_delay = delay;
+        let mut rx_delay = self.delay.clone();
+        let mut main_delay = self.delay.clone();
 
         // the receive loop has to run during commissioning: it idles until the
         // join completes, then delivers the Trust Center's replies
@@ -237,15 +241,16 @@ async fn drive<T>(
     .await
 }
 
-impl<'d, M, H, S> Stack<'d, M, H, S>
+impl<'d, M, D, H, S> Stack<'d, M, D, H, S>
 where
     M: Mlme,
+    D: DelayNs + Clone,
     H: ClusterRequestHandler,
     S: StorageDriver,
 {
     /// The device this stack drives, for everything the application sends and
     /// asks itself (APSDE-SAP, binding, leaving).
-    pub fn device(&self) -> &ZigbeeDevice<M> {
+    pub fn device(&self) -> &ZigbeeDevice<M, D> {
         &self.device
     }
 
@@ -492,7 +497,10 @@ where
                 }
                 Err(e) => defmt_or_log::debug!("[APP] rx dispatch error: {:?}", e),
             }
-            delay.delay_ms(self.poll_interval_ms()).await;
+            select! {
+                () = delay.delay_ms(self.poll_interval_ms()) => {},
+                () = device.nlme().wait_poll_request() => {},
+            }
         }
     }
 

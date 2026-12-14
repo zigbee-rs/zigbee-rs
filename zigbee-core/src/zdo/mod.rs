@@ -49,7 +49,7 @@ use crate::zdp::descriptor;
 // number of MAC poll attempts when waiting for the Trust Center to deliver the
 // network key (4.4.10); wide enough to cover the router -> TC -> router
 // round-trip when the parent is not the coordinator
-const TRANSPORT_KEY_POLL_RETRIES: u8 = 20;
+const TRANSPORT_KEY_POLL_ATTEMPTS: u8 = 20;
 // receive loop plus application tasks waiting to talk to the network
 const MAX_JOIN_WAITERS: usize = 4;
 
@@ -78,9 +78,9 @@ pub enum RejoinScan {
 /// `&self` and rely on the MAC's interior mutability plus atomic counters, so a
 /// single `ZigbeeDevice` can be shared (e.g. as `&'static`) between a receive
 /// loop and the application's transmit path.
-pub struct ZigbeeDevice<M> {
+pub struct ZigbeeDevice<M, D> {
     config: Config,
-    nlme: Nlme<M>,
+    nlme: Nlme<M, D>,
     apsme: Apsme,
     // ZDP transaction sequence number (2.4.2), independent of the APS counter
     zdp_seq: AtomicU8,
@@ -232,9 +232,9 @@ const fn zdp_reply(cluster_id: u16, len: usize) -> ClusterReply {
     }
 }
 
-impl<M: Mlme> ZigbeeDevice<M> {
+impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
     /// Creates a new instance owning the given NWK management entity.
-    pub fn new(config: Config, nlme: Nlme<M>) -> Self {
+    pub fn new(config: Config, nlme: Nlme<M, D>) -> Self {
         let aps_counter_init = nlme.random_u8();
         let zdp_seq_init = nlme.random_u8();
         Self {
@@ -277,7 +277,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
 
     /// Access the owned NWK management entity (used by BDB during
     /// commissioning).
-    pub fn nlme(&self) -> &Nlme<M> {
+    pub fn nlme(&self) -> &Nlme<M, D> {
         &self.nlme
     }
 
@@ -593,7 +593,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
         let mut buf = [0u8; 128];
         let mut nwk_data = self
             .nlme
-            .poll_nwk_data(&mut buf, TRANSPORT_KEY_POLL_RETRIES)
+            .poll_parent_until_data(&mut buf, TRANSPORT_KEY_POLL_ATTEMPTS)
             .await?;
 
         // SAFETY: we can safely take a &mut since it references the buf above
@@ -1327,6 +1327,7 @@ mod tests {
 
     use super::*;
     // NIB and AIB are process-wide singletons
+    use crate::NoDelay;
     use crate::TEST_MUTEX;
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerMode;
     use crate::apl::descriptors::node_power_descriptor::CurrentPowerSourceLevel;
@@ -1417,12 +1418,12 @@ mod tests {
         }
     }
 
-    fn make_device(logical_type: LogicalType) -> ZigbeeDevice<MockMlme> {
+    fn make_device(logical_type: LogicalType) -> ZigbeeDevice<MockMlme, NoDelay> {
         let mut mac = MockMlme::new();
         mac.expect_ieee_address()
             .return_const(IeeeAddress(0xa4c1_0000_0000_0001));
         mac.expect_random_u32().return_const(0u32);
-        let nlme = Nlme::new(mac);
+        let nlme = Nlme::new(mac, NoDelay);
         let config = Config {
             device_type: logical_type,
             ..Config::default()

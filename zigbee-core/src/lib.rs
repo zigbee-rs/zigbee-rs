@@ -61,6 +61,15 @@ extern crate std;
 #[cfg(test)]
 pub(crate) static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct NoDelay;
+
+#[cfg(test)]
+impl embedded_hal_async::delay::DelayNs for NoDelay {
+    async fn delay_ns(&mut self, _ns: u32) {}
+}
+
 // dev-dependency only used by the storage tests
 #[cfg(all(test, not(feature = "storage")))]
 use sequential_storage as _;

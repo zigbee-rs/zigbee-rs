@@ -134,7 +134,7 @@ type Handler = (
 );
 
 /// The running stack this application's tasks share.
-type Stack = zigbee::Stack<'static, EspMlme<'static>, Handler, ZigbeeFlash>;
+type Stack = zigbee::Stack<'static, EspMlme<'static>, Delay, Handler, ZigbeeFlash>;
 
 static STACK: StaticCell<Stack> = StaticCell::new();
 
@@ -219,7 +219,7 @@ const DEFAULT_REPORT_INTERVAL_SECS: u32 = 30;
 async fn stack_task(stack: &'static Stack) {
     // returns only when no rejoin could get us back onto the network: the
     // network is gone or our keys are stale, so re-commission from scratch
-    let outcome = stack.run(Delay).await;
+    let outcome = stack.run().await;
     println!("Off the network ({outcome:?}), forgetting it and rebooting in 60s");
     Timer::after_secs(60).await;
     stack.forget_network().await;
@@ -268,7 +268,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         &TEMPERATURE,
         UnsupportedClusterResponder::new(&INPUT_CLUSTERS),
     );
-    let stack: &'static Stack = STACK.init(Stack::new(mac, config, handler, storage));
+    let stack: &'static Stack = STACK.init(Stack::new(mac, Delay, config, handler, storage));
 
     // the stack task is all it takes: it commissions the device, answers the
     // interview, keeps the parent link alive and persists NIB/AIB changes

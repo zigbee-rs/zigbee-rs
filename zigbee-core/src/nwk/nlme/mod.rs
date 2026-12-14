@@ -20,6 +20,7 @@ use core::sync::atomic::Ordering;
 
 use byte::BytesExt;
 use byte::TryRead;
+use embedded_hal_async::delay::DelayNs;
 use management::NlmeEdScanConfirm;
 use management::NlmeEdScanRequest;
 use management::NlmeJoinConfirm;
@@ -43,6 +44,7 @@ use zigbee_mac::Address;
 use zigbee_mac::AssociationStatus;
 use zigbee_mac::MacShortAddress;
 use zigbee_mac::PanId;
+use zigbee_mac::mlme::A_RESPONSE_WAIT_TIME;
 use zigbee_mac::mlme::MacConfig;
 use zigbee_mac::mlme::MacError;
 use zigbee_mac::mlme::Mlme;
@@ -50,7 +52,9 @@ use zigbee_mac::mlme::ScanType;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 use zigbee_types::StorageVec;
+use zigbee_types::select;
 use zigbee_types::sync::Signal;
+use zigbee_types::sync::SingleWaiterEvent;
 use zigbee_types::sync::with_timeout;
 
 use crate::nwk::frame::CommandFrame as NwkCommandFrame;
@@ -93,11 +97,10 @@ const NO_PENDING_TIMEOUT: u8 = 0xff;
 
 // poll attempts while waiting for the parent to deliver a buffered Rejoin
 // Response (3.4.7.1: indirect transmission for a sleepy child)
-const REJOIN_RESPONSE_POLL_RETRIES: u8 = 20;
+const REJOIN_RESPONSE_POLL_ATTEMPTS: u8 = 20;
 
-// poll attempts covering macResponseWaitTime while waiting for the keepalive's
-// End Device Timeout Response (3.6.10.3)
-const TIMEOUT_RESPONSE_POLL_RETRIES: u8 = 3;
+// IEEE 802.15.4 7.5.6.3 aResponseWaitTime at 16 µs per symbol
+const RESPONSE_WAIT_US: u32 = A_RESPONSE_WAIT_TIME * 16;
 
 // `parent_timeout_remaining_ms` value meaning "not tracking": either no
 // timeout was negotiated or it already expired
@@ -141,8 +144,9 @@ impl From<byte::Error> for NetworkError {
 /// Provides the management service access point (NLME-SAP) that allows
 /// the next higher layer to interact with the NWK layer: network
 /// discovery, formation, joining, rejoining, data transmission, etc.
-pub struct Nlme<M> {
+pub struct Nlme<M, D> {
     mac: M,
+    delay: D,
     nwk_seq: AtomicU8,
     // requested timeout enum awaiting a response (3.6.10.2); 0xff = none
     pending_timeout_request: AtomicU8,
@@ -157,6 +161,7 @@ pub struct Nlme<M> {
     // End Device Timeout Response (3.4.12) handed from the receive path to the
     // keepalive waiting for it
     timeout_response: Signal<EndDeviceTimeoutResponse>,
+    poll_request: SingleWaiterEvent,
     // NLME-LEAVE.indication (3.2.2.19) raised by the receive path for the
     // higher layer, which decides whether to re-commission or rejoin
     leave_indication: Signal<NlmeLeaveIndication>,
@@ -184,26 +189,30 @@ pub enum KeepaliveMethod {
     None,
 }
 
-impl<M> Nlme<M>
+impl<M, D> Nlme<M, D>
 where
     M: Mlme,
+    D: DelayNs + Clone,
 {
-    /// Creates a new instance owning the given MAC.
+    /// Creates a new instance owning the given MAC and a delay to time the
+    /// waits for responses from the parent.
     ///
     /// Mirrors the MAC's hardware-provisioned IEEE address into
     /// `nwkIeeeAddress`, so it is valid even when resuming on a network
     /// without re-associating. The information bases must be initialized
     /// first.
-    pub fn new(mac: M) -> Self {
+    pub fn new(mac: M, delay: D) -> Self {
         nib::get_ref().update_ieee_address(|value| *value = mac.ieee_address());
         let nwk_seq = AtomicU8::new(mac.random_u8());
         Self {
             mac,
+            delay,
             nwk_seq,
             pending_timeout_request: AtomicU8::new(NO_PENDING_TIMEOUT),
             parent_timeout_remaining_ms: AtomicU32::new(PARENT_TIMEOUT_INACTIVE),
             rejoin_response: Signal::new(),
             timeout_response: Signal::new(),
+            poll_request: SingleWaiterEvent::new(),
             leave_indication: Signal::new(),
             nwk_status_indication: Signal::new(),
             transmit_failures: spin::RwLock::new(StorageVec::new()),
@@ -429,17 +438,11 @@ where
     /// and keeps its own default, leaving this device without a keepalive
     /// method.
     pub async fn negotiate_end_device_timeout(&self) -> Result<bool, NetworkError> {
-        // arm before transmitting: the response may be delivered by a
-        // concurrently running receive loop
+        // armed before tx since the rx loop may deliver the response first
         self.timeout_response.reset();
         self.send_end_device_timeout_request().await?;
 
-        let response = with_timeout(
-            self.timeout_response.wait(),
-            self.poll_until_timeout_response(TIMEOUT_RESPONSE_POLL_RETRIES),
-        )
-        .await
-        .or_else(|| self.timeout_response.try_take());
+        let response = self.wait_timeout_response().await;
 
         match response {
             Some(response) if response.status == EndDeviceTimeoutResponse::STATUS_SUCCESS => {
@@ -513,21 +516,14 @@ where
     /// [`NetworkStatusCode::ParentLinkFailure`] and returns
     /// [`NetworkError::ParentLinkFailure`].
     pub async fn send_timeout_request_keepalive(&self) -> Result<(), NetworkError> {
-        // arm before transmitting: the response may be delivered by a
-        // concurrently running receive loop
+        // armed before tx since the rx loop may deliver the response first
         self.timeout_response.reset();
         if let Err(e) = self.send_end_device_timeout_request().await {
             defmt_or_log::warn!("[NWK] keepalive transmission failed ({:?})", e);
             return Err(self.parent_link_failure());
         }
 
-        let response = with_timeout(
-            self.timeout_response.wait(),
-            self.poll_until_timeout_response(TIMEOUT_RESPONSE_POLL_RETRIES),
-        )
-        .await
-        // the response may have arrived in the very poll that ended the polling
-        .or_else(|| self.timeout_response.try_take());
+        let response = self.wait_timeout_response().await;
 
         match response {
             Some(response) if response.status == EndDeviceTimeoutResponse::STATUS_SUCCESS => {
@@ -545,35 +541,29 @@ where
         }
     }
 
-    // poll the parent until the End Device Timeout Response has been processed
-    // or `retries` polls went unanswered; a sleepy child only receives the
-    // response by polling for it
-    async fn poll_until_timeout_response(&self, retries: u8) {
-        let mut buf = [0u8; 128];
-        for attempt in 0..retries {
-            if self.timeout_response.is_signaled() {
-                return;
-            }
-
-            defmt_or_log::debug!("[NWK] timeout-response poll {}/{}", attempt + 1, retries);
-
-            match self.poll_parent(&mut buf).await {
-                Ok(Some(len)) => {
-                    defmt_or_log::debug!("[NWK] timeout-response poll: received {} bytes", len);
-                    match self.process_received_nwk_frame(&mut buf[..len]).await {
-                        Ok(Some(_)) => {
-                            defmt_or_log::debug!("[NWK] keepalive poll dropped a data frame");
-                        }
-                        Ok(None) => (),
-                        Err(e) => {
-                            defmt_or_log::debug!("[NWK] keepalive frame not processed: {:?}", e);
-                        }
-                    }
-                }
-                Ok(None) => defmt_or_log::debug!("[NWK] timeout-response poll: no queued frame"),
-                Err(e) => defmt_or_log::debug!("[NWK] keepalive poll failed: {:?}", e),
-            }
+    async fn wait_timeout_response(&self) -> Option<EndDeviceTimeoutResponse> {
+        let mut delay = self.delay.clone();
+        if let Some(response) = with_timeout(
+            self.timeout_response.wait(),
+            delay.delay_us(RESPONSE_WAIT_US),
+        )
+        .await
+        {
+            return Some(response);
         }
+        // IEEE 802.15.4 7.5.6.3 data request aResponseWaitTime after the request
+        self.poll_request.signal();
+        with_timeout(
+            self.timeout_response.wait(),
+            delay.delay_us(RESPONSE_WAIT_US),
+        )
+        .await
+    }
+
+    /// Wait until the network layer needs a data poll to receive a response
+    /// from the parent (IEEE 802.15.4 7.5.6.3).
+    pub async fn wait_poll_request(&self) {
+        self.poll_request.wait().await;
     }
 
     /// Restart the local end-device timeout after evidence that the parent
@@ -1712,7 +1702,7 @@ where
             .map_err(|_| NlmeJoinStatus::MacError)?;
 
         let response = self
-            .await_rejoin_response(REJOIN_RESPONSE_POLL_RETRIES)
+            .await_rejoin_response(REJOIN_RESPONSE_POLL_ATTEMPTS)
             .await
             .ok_or(NlmeJoinStatus::MacError)?;
 
@@ -1807,66 +1797,54 @@ where
 
     /// Wait for the receive path to deliver the Rejoin Response (3.4.7).
     ///
-    /// A concurrently running receive loop may deliver it; otherwise the
-    /// bounded polling below does.
-    async fn await_rejoin_response(&self, retries: u8) -> Option<RejoinResponse> {
-        with_timeout(
-            self.rejoin_response.wait(),
-            self.poll_until_rejoin_response(retries),
-        )
-        .await
-        // the response may have arrived in the very poll that ended the polling
-        .or_else(|| self.rejoin_response.try_take())
-    }
-
-    /// Poll the parent until the Rejoin Response has been processed or
-    /// `retries` polls went unanswered.
-    ///
-    /// Drives reception for a caller whose receive loop is not running yet; a
-    /// data frame cannot be dispatched from here and is left to that loop.
-    async fn poll_until_rejoin_response(&self, retries: u8) {
+    /// Polls the parent itself, as the receive loop is not running yet
+    /// during a rejoin.
+    async fn await_rejoin_response(&self, attempts: u8) -> Option<RejoinResponse> {
         let mut buf = [0u8; 128];
-        for _ in 0..retries {
-            if self.rejoin_response.is_signaled() {
-                return;
-            }
-            match self.poll_parent(&mut buf).await {
-                Ok(Some(len)) => match self.process_received_nwk_frame(&mut buf[..len]).await {
-                    Ok(Some(_)) => defmt_or_log::debug!("[NWK-REJOIN] polled data frame dropped"),
-                    Ok(None) => (),
-                    Err(e) => {
-                        defmt_or_log::debug!("[NWK-REJOIN] polled frame not processed: {:?}", e);
-                    }
-                },
-                Ok(None) => (),
-                Err(e) => defmt_or_log::debug!("[NWK-REJOIN] poll failed: {:?}", e),
+        select! {
+            response = self.rejoin_response.wait() => Some(response),
+            polled = self.poll_parent_until_data(&mut buf, attempts) => {
+                if polled.is_ok() {
+                    defmt_or_log::debug!("[NWK-REJOIN] polled data frame dropped");
+                }
+                // the response may have arrived in the poll that ended the polling
+                self.rejoin_response.try_take()
             }
         }
     }
 
-    /// Poll the coordinator for pending data, strip the NWK header, and
-    /// return the APS payload (3.6.2).
-    pub async fn poll_nwk_data<'a>(
+    /// Poll the parent until it delivers an NWK data frame and return it
+    /// (3.6.6).
+    ///
+    /// NWK commands are processed on the way. Gives up with
+    /// [`MacError::NoData`] after `attempts` polls, which are spaced by the
+    /// MAC response wait time.
+    pub async fn poll_parent_until_data<'a>(
         &self,
         buf: &'a mut [u8],
-        retries: u8,
+        attempts: u8,
     ) -> Result<NwkDataFrame<'a>, NetworkError> {
-        for _ in 0..retries {
+        let mut delay = self.delay.clone();
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                // IEEE 802.15.4 7.5.6.3
+                delay.delay_us(RESPONSE_WAIT_US).await;
+            }
             // SAFETY: `buf` is mutably borrowed once at a time
             // need to get rid of the 'a lifetime in the loop
             // &mut buf is still guaranteed within 'a
             let buf = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
             match self.poll_nwk_frame(buf).await {
-                Ok(Some(data_frame)) => {
-                    return Ok(data_frame);
-                }
-                // keep polling: nothing buffered, a NWK command frame, or ambient
-                // traffic the pre-key joiner cannot decode (SecurityError/ParseError)
-                // the NWK-unsecured transport-key (4.6.3.7.2) stays buffered for a
-                // later poll
+                Ok(Some(data_frame)) => return Ok(data_frame),
+                // keep polling: nothing buffered, a NWK command frame, ambient
+                // traffic a pre-key joiner cannot decode or an unacknowledged poll
                 Ok(None) => (),
-                Err(e @ (NetworkError::SecurityError(_) | NetworkError::ParseError)) => {
-                    defmt_or_log::debug!("[NWK-POLL] dropped rx frame: {:?}", e);
+                Err(
+                    e @ (NetworkError::SecurityError(_)
+                    | NetworkError::ParseError
+                    | NetworkError::MacError(MacError::NoAck)),
+                ) => {
+                    defmt_or_log::debug!("[NWK-POLL] poll attempt failed: {:?}", e);
                 }
                 Err(e) => return Err(e),
             }
@@ -1931,9 +1909,8 @@ mod tests {
     // module that touches it, not just this one
     use crate::TEST_MUTEX;
 
-    // minimal async block_on — the mock futures resolve immediately so a
-    // single poll is sufficient
-    #[allow(clippy::panic)]
+    // minimal async block_on: the mock futures resolve immediately, so only
+    // the test delay's single yield is ever pending
     fn block_on<F: Future>(f: F) -> F::Output {
         use core::pin::pin;
         use core::task::Context;
@@ -1952,9 +1929,10 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let mut f = pin!(f);
 
-        match f.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => val,
-            Poll::Pending => panic!("block_on: future returned Pending"),
+        loop {
+            if let Poll::Ready(val) = f.as_mut().poll(&mut cx) {
+                return val;
+            }
         }
     }
 
@@ -2022,7 +2000,12 @@ mod tests {
         }
     }
 
-    fn make_nlme(mut mac: MockMlme) -> (std::sync::MutexGuard<'static, ()>, Nlme<MockMlme>) {
+    fn make_nlme(
+        mut mac: MockMlme,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        Nlme<MockMlme, YieldDelay>,
+    ) {
         let guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use crate::nwk::nib;
         nib::try_init();
@@ -2036,7 +2019,7 @@ mod tests {
         mac.expect_ieee_address()
             .return_const(IeeeAddress(0xa4c1_0000_0000_0001));
         mac.expect_random_u32().return_const(0u32);
-        (guard, Nlme::new(mac))
+        (guard, Nlme::new(mac, YieldDelay))
     }
 
     fn default_join_request(epid: u64) -> NlmeJoinRequest {
@@ -2731,7 +2714,7 @@ mod tests {
 
     /// Seed the global NIB with a joined-network state: parent neighbor,
     /// addresses, and NWK security material.
-    fn seed_joined_nib(nlme: &Nlme<MockMlme>) {
+    fn seed_joined_nib(nlme: &Nlme<MockMlme, YieldDelay>) {
         use zigbee_types::ByteArray;
 
         use crate::nwk::nib::NetworkSecurityMaterialDescriptor;
@@ -3193,8 +3176,6 @@ mod tests {
     fn keepalive_without_response_raises_parent_link_failure() {
         let mut mac = MockMlme::new();
         mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
-        mac.expect_poll_data()
-            .returning(|_, _| Err(MacError::NoData));
 
         let (_guard, nlme) = make_nlme(mac);
         seed_joined_nib(&nlme);
@@ -3206,6 +3187,7 @@ mod tests {
 
         let result = block_on(nlme.send_timeout_request_keepalive());
         assert!(matches!(result, Err(NetworkError::ParentLinkFailure)));
+        assert!(nlme.poll_request.is_set());
         assert_eq!(
             nlme.take_nwk_status_indication().map(|i| i.status),
             Some(NetworkStatusCode::ParentLinkFailure)
@@ -3213,15 +3195,27 @@ mod tests {
     }
 
     #[test]
+    fn poll_parent_until_data_keeps_polling_past_no_ack() {
+        let mut mac = MockMlme::new();
+        mac.expect_poll_data()
+            .times(3)
+            .returning(|_, _| Err(MacError::NoAck));
+
+        let (_guard, nlme) = make_nlme(mac);
+        seed_joined_nib(&nlme);
+
+        let mut buf = [0u8; 128];
+        let result = block_on(nlme.poll_parent_until_data(&mut buf, 3));
+        assert!(matches!(
+            result,
+            Err(NetworkError::MacError(MacError::NoData))
+        ));
+    }
+
+    #[test]
     fn keepalive_response_refreshes_local_timeout() {
-        // the parent answers the keepalive on the next poll
         let mut mac = MockMlme::new();
         mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
-        mac.expect_poll_data().returning(|_, buf| {
-            let frame = encrypted_timeout_response(EndDeviceTimeoutResponse::STATUS_SUCCESS);
-            buf[..frame.len()].copy_from_slice(&frame);
-            Ok((frame.len(), 200))
-        });
 
         let (_guard, nlme) = make_nlme(mac);
         seed_joined_nib(&nlme);
@@ -3233,7 +3227,19 @@ mod tests {
             *value = EndDeviceTimeoutResponse::TIMEOUT_REQUEST_KEEPALIVE;
         });
 
-        assert!(block_on(nlme.send_timeout_request_keepalive()).is_ok());
+        // stands in for the receive path delivering the parent's response
+        let deliver = async {
+            let mut frame = encrypted_timeout_response(EndDeviceTimeoutResponse::STATUS_SUCCESS);
+            let _ = nlme.process_received_nwk_frame(&mut frame).await;
+            core::future::pending::<()>().await;
+        };
+        let result = block_on(async {
+            select! {
+                result = nlme.send_timeout_request_keepalive() => result,
+                () = deliver => Err(NetworkError::ParentLinkFailure),
+            }
+        });
+        assert!(result.is_ok());
         assert!(nlme.take_nwk_status_indication().is_none());
         // the negotiated 120 s are being tracked again
         assert!(!nlme.tick_parent_timeout(119_000));
@@ -3511,6 +3517,16 @@ mod tests {
 
         assert_eq!(confirm.status, NlmeJoinStatus::Success);
         assert_eq!(*nlme.nib().extended_panid(), 0xDEAD);
+    }
+
+    // yields once, so a concurrent future gets to run during every wait
+    #[derive(Clone)]
+    struct YieldDelay;
+
+    impl DelayNs for YieldDelay {
+        async fn delay_ns(&mut self, _ns: u32) {
+            zigbee_types::sync::yield_now().await;
+        }
     }
 
     /// An encrypted End Device Timeout Response as the parent sends it.
