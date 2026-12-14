@@ -38,7 +38,7 @@ When you're happy with your changes, create Atomic commits on a **new feature br
 
 Atomic commits will make it easier to track down regressions. Also, it enables the ability to cherry-pick or revert a change if needed.
 
-1. Fork it (https://github.com/thebino/zigbee-rs/fork)
+1. Fork it (https://github.com/zigbee-rs/zigbee-rs/fork)
 2. Create a new feature branch (`git checkout -b feature/fooBar`)
 3. Commit your changes (`git commit -am 'Add some fooBar'`)
 4. Push to the branch (`git push origin feature/fooBar`)
