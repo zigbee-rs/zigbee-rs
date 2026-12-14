@@ -26,6 +26,10 @@ pub const A_RESPONSE_WAIT_TIME: u32 = 32 * A_BASE_SUPER_FRAME_DURATION;
 /// missing acknowledgment). See IEEE 802.15.4-2003 7.4.2 (aMaxFrameRetries).
 pub const A_MAX_FRAME_RETRIES: u8 = 3;
 
+/// The maximum time, in symbols, to wait for a frame intended as a response to
+/// a data request frame. See IEEE 802.15.4-2003 7.4.1 (aMaxFrameResponseTime).
+pub const A_MAX_FRAME_RESPONSE_TIME: u32 = 1220;
+
 /// MAC sub-layer management entity.
 ///
 /// All methods take `&self`: an implementation is expected to provide its own
@@ -129,6 +133,9 @@ pub struct MacConfig {
     pub auto_ack_rx: Option<bool>,
     /// Wait for the acknowledgement of transmitted frames that request it.
     pub auto_ack_tx: Option<bool>,
+    /// Keep the receiver on while idle (`macRxOnWhenIdle`, IEEE 802.15.4
+    /// 7.4.2).
+    pub rx_on_when_idle: Option<bool>,
 }
 
 impl MacConfig {
@@ -142,6 +149,7 @@ impl MacConfig {
             promiscuous: Some(false),
             auto_ack_rx: Some(true),
             auto_ack_tx: Some(true),
+            rx_on_when_idle: None,
         }
     }
 }
@@ -151,6 +159,14 @@ impl MacConfig {
     pub fn channel(channel: u8) -> Self {
         Self {
             channel: Some(channel),
+            ..Self::default()
+        }
+    }
+
+    /// Set only `macRxOnWhenIdle`.
+    pub fn rx_on_when_idle(on: bool) -> Self {
+        Self {
+            rx_on_when_idle: Some(on),
             ..Self::default()
         }
     }
@@ -207,7 +223,7 @@ pub enum MacError {
     TxTimeout,
     #[cfg(feature = "esp")]
     #[error("radio error")]
-    RadioError(#[from] esp_radio::ieee802154::Error),
+    RadioError(#[from] esp_radio::ieee802154::Ieee802154Error),
     #[cfg(feature = "esp")]
     #[error("timed out waiting for the radio (held by another MAC operation)")]
     RadioLockTimeout,

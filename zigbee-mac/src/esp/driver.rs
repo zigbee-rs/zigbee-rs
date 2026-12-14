@@ -2,9 +2,10 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 use esp_hal::efuse;
+use esp_hal::rtc_cntl::WakeLock;
 use esp_radio::ieee802154::Config;
-use esp_radio::ieee802154::Error as Ieee802154Error;
 use esp_radio::ieee802154::Ieee802154;
+use esp_radio::ieee802154::Ieee802154Error;
 use esp_radio::ieee802154::ReceivedFrame;
 use zigbee_types::select;
 
@@ -46,6 +47,9 @@ pub struct Ieee802154Driver<'a> {
     /// IEEE 802.15.4 extended (EUI-64) address derived from the
     /// ESP32's factory-burned eFuse MAC address.
     ieee_address: ieee802154::mac::ExtendedAddress,
+    rx_on_when_idle: bool,
+    listening: bool,
+    receiving: Option<WakeLock>,
 }
 
 impl<'a> Ieee802154Driver<'a> {
@@ -60,6 +64,9 @@ impl<'a> Ieee802154Driver<'a> {
             driver: ieee802154,
             config,
             ieee_address,
+            rx_on_when_idle: false,
+            listening: false,
+            receiving: None,
         };
 
         driver
@@ -70,8 +77,6 @@ impl<'a> Ieee802154Driver<'a> {
             .driver
             .set_tx_failed_callback_fn(Self::tx_failed_callback);
 
-        driver.config.rx_when_idle = true;
-        driver.config.ext_addr = Some(ieee_address.0);
         driver.update_driver_config(|_| {});
 
         driver
@@ -89,9 +94,39 @@ impl<'a> Ieee802154Driver<'a> {
 
     pub fn update_driver_config(&mut self, update_fn: impl Fn(&mut Config)) {
         update_fn(&mut self.config);
-        self.config.rx_when_idle = true;
+        let receiver_on = self.listening || self.rx_on_when_idle;
+        self.config.rx_when_idle = receiver_on;
+        self.config.modem_sleep = !receiver_on;
         self.config.ext_addr = Some(self.ieee_address.0);
         self.driver.set_config(self.config);
+    }
+
+    pub fn set_rx_on_when_idle(&mut self, on: bool) {
+        self.rx_on_when_idle = on;
+        self.idle();
+    }
+
+    pub fn listen(&mut self) {
+        self.listening = true;
+        self.idle();
+    }
+
+    pub fn end_listen(&mut self) {
+        self.listening = false;
+        self.idle();
+    }
+
+    pub fn idle(&mut self) {
+        self.update_driver_config(|_| {});
+        // config applies only when rx or tx starts and start_receive is a
+        // no-op while receiving so stop first
+        self.driver.sleep();
+        if self.listening || self.rx_on_when_idle {
+            self.receiving.get_or_insert_with(WakeLock::new);
+            self.driver.start_receive();
+        } else {
+            self.receiving = None;
+        }
     }
 
     fn rx_callback() {
@@ -106,13 +141,11 @@ impl<'a> Ieee802154Driver<'a> {
         TX_SIGNAL.signal(TxEvent::Failed);
     }
 
-    /// Transmit a frame. The radio automatically returns to RX mode
-    /// after transmission completes (`rx_when_idle = true`).
-    ///
     /// For an acknowledgment-requested frame tx-done fires only once the ACK is
     /// received, so [`Self::last_tx_acked`] is valid on `Ok`. Returns
     /// [`MacError::TxFailed`] on no-ACK, CCA-busy or a coex abort.
     pub async fn transmit(&mut self, frame: &[u8]) -> Result<(), MacError> {
+        let _awake = WakeLock::new();
         TX_SIGNAL.reset();
         self.driver.transmit_raw(frame, true)?;
         // bound the wait: a lost interrupt would otherwise block here forever

@@ -244,7 +244,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    esp_rtos::start(timg0.timer0);
 
     esp_alloc::heap_allocator!(size: 24 * 1024);
 
@@ -256,7 +256,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     let config = stack_config();
 
-    let ieee802154 = Ieee802154::new(peripherals.IEEE802154);
+    let ieee802154 = Ieee802154::new(peripherals.IEEE802154).expect("init 802.15.4 radio");
     // the stack programs the radio from the restored information base: on a
     // reboot while joined it resumes instead of re-commissioning
     let mac = EspMlme::new(ieee802154, esp_radio::ieee802154::Config::default());
