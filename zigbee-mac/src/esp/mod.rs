@@ -23,6 +23,7 @@ use crate::esp::driver::Ieee802154Driver;
 use crate::esp::fair_mutex::FairMutex;
 use crate::esp::fair_mutex::FairMutexGuard;
 use crate::mlme::A_BASE_SUPER_FRAME_DURATION;
+use crate::mlme::A_MAX_FRAME_RESPONSE_TIME;
 use crate::mlme::A_MAX_FRAME_RETRIES;
 use crate::mlme::A_RESPONSE_WAIT_TIME;
 use crate::mlme::AssociationResponse;
@@ -45,9 +46,6 @@ const ASSOCIATE_REQUEST_RETRIES: u8 = 3;
 
 // number of times the association response is polled per request attempt
 const ASSOCIATE_POLL_RETRIES: u8 = 5;
-
-// number of poll rounds per steady-state MLME-POLL before reporting no data
-const POLL_DATA_RETRIES: u8 = 5;
 
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
@@ -464,6 +462,7 @@ impl EspMlmeInner<'_> {
 
         defmt_or_log::debug!("[MLME-SCAN] start scan");
 
+        self.driver.listen();
         let mut pan_descriptor = Vec::new();
         for c in channels {
             if (c as usize) >= MAX_IEEE802154_CHANNELS {
@@ -481,6 +480,7 @@ impl EspMlmeInner<'_> {
             }
         }
 
+        self.driver.end_listen();
         defmt_or_log::debug!("[MLME-SCAN] success");
 
         Ok(ScanResult {
@@ -490,6 +490,17 @@ impl EspMlmeInner<'_> {
     }
 
     async fn associate(
+        &mut self,
+        channel: u8,
+        dest: Address,
+        capabilities: CapabilityInformation,
+    ) -> Result<AssociationResponse, MacError> {
+        let result = self.associate_listening(channel, dest, capabilities).await;
+        self.driver.end_listen();
+        result
+    }
+
+    async fn associate_listening(
         &mut self,
         channel: u8,
         dest: Address,
@@ -507,9 +518,8 @@ impl EspMlmeInner<'_> {
             config.auto_ack_rx = true;
             config.promiscuous = false;
         });
-        // arm RX after the config change: otherwise general RX is off until a
-        // later TX triggers rx-on-when-idle and the response is missed
-        self.driver.start_receive();
+        // rx on for the whole handshake regardless of macRxOnWhenIdle
+        self.driver.listen();
 
         let ext_addr = self.driver.ieee_address();
         // 7.3.1.1: source PAN is the broadcast PAN (0xffff), source is the ext
@@ -589,35 +599,35 @@ impl EspMlmeInner<'_> {
             defmt_or_log::trace!("[MLME-POLL] rx buffered data len={}", len);
             return Ok((len, lqi));
         }
-        let timeout_us = (A_RESPONSE_WAIT_TIME as u64) * 16;
+        // listen before tx to catch a response right after the ack
+        self.driver.listen();
+        let result = self.poll_listening(coord_address, buf).await;
+        self.driver.end_listen();
+        result
+    }
 
-        // retry the poll handshake (7.5.6.3)
-        let mut acked = false;
-        for _ in 0..POLL_DATA_RETRIES {
-            let (data_req, len) = self.data_request_frame(coord_address)?;
-            match self.transmit_acked(&data_req[..len]).await {
-                // no ack after retries: the parent may be busy; keep listening
-                Ok(()) => acked = true,
-                Err(MacError::NoAck) => {}
-                Err(e) => return Err(e),
-            }
-            // arm RX for the indirect response (~2-3ms after the poll ack);
-            // start_receive is a no-op if already receiving
-            self.driver.start_receive();
-            if let Some((len, lqi)) = self.recv_data_response(timeout_us, buf).await? {
-                defmt_or_log::trace!("[MLME-POLL] rx data len={}", len);
-                return Ok((len, lqi));
-            }
-        }
-        // an unacknowledged poll says nothing about buffered data: the parent
-        // itself is unreachable, which the NWK layer treats as a missed
-        // keepalive (3.6.10.3)
-        if acked {
+    async fn poll_listening(
+        &mut self,
+        coord_address: Address,
+        buf: &mut [u8],
+    ) -> Result<(usize, u8), MacError> {
+        let (data_req, len) = self.data_request_frame(coord_address)?;
+        self.transmit_acked(&data_req[..len]).await?;
+        // frame pending clear in the ack means no data (IEEE 802.15.4 7.5.6.3)
+        if self.driver.last_ack_frame_pending() != Some(true) {
             defmt_or_log::trace!("[MLME-POLL] no data");
-            Err(MacError::NoData)
-        } else {
-            defmt_or_log::trace!("[MLME-POLL] no ack");
-            Err(MacError::NoAck)
+            return Err(MacError::NoData);
+        }
+        let timeout_us = u64::from(A_MAX_FRAME_RESPONSE_TIME) * 16;
+        match self.recv_data_response(timeout_us, buf).await? {
+            None | Some((0, _)) => {
+                defmt_or_log::trace!("[MLME-POLL] no data");
+                Err(MacError::NoData)
+            }
+            Some((len, lqi)) => {
+                defmt_or_log::trace!("[MLME-POLL] rx data len={}", len);
+                Ok((len, lqi))
+            }
         }
     }
 
@@ -713,9 +723,10 @@ impl Mlme for EspMlme<'_> {
                 driver.auto_ack_tx = auto_ack_tx;
             }
         });
-        // arm RX for the new configuration: otherwise reception stays off
-        // until the next transmit triggers rx-on-when-idle
-        inner.driver.start_receive();
+        match config.rx_on_when_idle {
+            Some(on) => inner.driver.set_rx_on_when_idle(on),
+            None => inner.driver.idle(),
+        }
     }
 
     async fn scan_network(

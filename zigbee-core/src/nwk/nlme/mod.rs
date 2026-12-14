@@ -413,6 +413,7 @@ where
             // a NIB persisted before the channel was tracked has none; a
             // scanning rejoin finds the network again
             channel: (channel != 0).then_some(channel),
+            rx_on_when_idle: Some(nib.capability_information().receiver_on_when_idle()),
             ..MacConfig::joined(channel, PanId(nib.panid()), ShortAddress(network_address))
         };
         self.mac.configure(config).await;
@@ -1512,6 +1513,13 @@ where
                             });
                             self.forget_discovered_networks();
 
+                            // IEEE 802.15.4 7.3.1.1.2
+                            self.mac
+                                .configure(MacConfig::rx_on_when_idle(
+                                    request.capability_information.receiver_on_when_idle(),
+                                ))
+                                .await;
+
                             return NlmeJoinConfirm {
                                 status: NlmeJoinStatus::Success,
                                 network_address: assigned_addr,
@@ -1730,7 +1738,10 @@ where
         // the receive path stored the assigned address; the hardware filter has
         // to follow it
         self.mac
-            .configure(MacConfig::short_address(response.network_address))
+            .configure(MacConfig {
+                rx_on_when_idle: Some(request.capability_information.receiver_on_when_idle()),
+                ..MacConfig::short_address(response.network_address)
+            })
             .await;
         self.forget_discovered_networks();
         // 3.2.2.13.3: nwkExtendedPANId names the network we are on again. a
@@ -2242,6 +2253,11 @@ mod tests {
     #[test]
     fn join_successful_association() {
         let mut mac = MockMlme::new();
+        // capability 0x80 announces rx off when idle
+        mac.expect_configure()
+            .times(1)
+            .withf(|config| *config == MacConfig::rx_on_when_idle(false))
+            .returning(|_| ());
         mac.expect_associate().returning(|_, _, _| {
             Ok(AssociationResponse {
                 device_address: IeeeAddress(0),
@@ -2278,6 +2294,7 @@ mod tests {
     #[test]
     fn join_wildcard_extended_pan_id_joins_the_discovered_network() {
         let mut mac = MockMlme::new();
+        mac.expect_configure().returning(|_| ());
         mac.expect_associate().returning(|_, _, _| {
             Ok(AssociationResponse {
                 device_address: IeeeAddress(0),
@@ -2306,6 +2323,7 @@ mod tests {
     #[test]
     fn join_sets_nwk_update_id_from_parent() {
         let mut mac = MockMlme::new();
+        mac.expect_configure().returning(|_| ());
         mac.expect_associate().returning(|_, _, _| {
             Ok(AssociationResponse {
                 device_address: IeeeAddress(0),
@@ -2350,6 +2368,7 @@ mod tests {
     #[test]
     fn join_skips_capacity_rejected_parent_tries_next() {
         let mut mac = MockMlme::new();
+        mac.expect_configure().returning(|_| ());
         let mut seq = mockall::Sequence::new();
         mac.expect_associate()
             .times(1)
@@ -3323,7 +3342,13 @@ mod tests {
         let mut mac = MockMlme::new();
         mac.expect_configure()
             .times(1)
-            .withf(|config| *config == MacConfig::joined(15, PanId(0xAAAA), ShortAddress(0x1234)))
+            .withf(|config| {
+                *config
+                    == MacConfig {
+                        rx_on_when_idle: Some(false),
+                        ..MacConfig::joined(15, PanId(0xAAAA), ShortAddress(0x1234))
+                    }
+            })
             .returning(|_| ());
 
         let (_guard, nlme) = make_nlme(mac);
