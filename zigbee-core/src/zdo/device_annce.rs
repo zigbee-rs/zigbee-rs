@@ -3,6 +3,7 @@
 //! ZDO sends Device_annce via the APSDE-SAP on endpoint 0.
 
 use byte::BytesExt;
+use embedded_hal_async::delay::DelayNs;
 
 use crate::aps::apsme::Apsme;
 use crate::nwk::nlme::NetworkError;
@@ -19,8 +20,8 @@ const ZDO_ENDPOINT: u8 = 0x00;
 ///
 /// Serializes the ZDP payload (transaction sequence number +
 /// [`DeviceAnnce`]) and hands it to the APS layer for broadcast.
-pub async fn broadcast<M: zigbee_mac::mlme::Mlme>(
-    nlme: &Nlme<M>,
+pub async fn broadcast<M: zigbee_mac::mlme::Mlme, D: DelayNs + Clone>(
+    nlme: &Nlme<M, D>,
     apsme: &Apsme,
     zdp_seq: u8,
     annce: DeviceAnnce,

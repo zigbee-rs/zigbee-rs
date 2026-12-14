@@ -160,9 +160,9 @@ impl BaseDeviceBehavior {
     /// falling back to [`Self::network_steering`] after
     /// [`ZigbeeDevice::forget_network`]; keeping the parent link alive
     /// afterwards is [`ZigbeeDevice::link_maintenance`].
-    pub async fn start_initialization_procedure<M: Mlme>(
+    pub async fn start_initialization_procedure<M: Mlme, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M>,
+        device: &ZigbeeDevice<M, D>,
         delay: &mut impl DelayNs,
     ) -> Result<Option<NlmeJoinConfirm>, NetworkError> {
         let nib = self.nib();
@@ -211,9 +211,9 @@ impl BaseDeviceBehavior {
     /// The receive loop task must be spawned before calling this: it idles
     /// until the join completes (`ZigbeeDevice::rx_loop`), then delivers the
     /// Trust Center's replies for the link key exchange.
-    pub async fn network_steering<M: Mlme>(
+    pub async fn network_steering<M: Mlme, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M>,
+        device: &ZigbeeDevice<M, D>,
         delay: &mut impl DelayNs,
         extended_pan_id: IeeeAddress,
         channels: core::ops::Range<u8>,
@@ -297,9 +297,9 @@ impl BaseDeviceBehavior {
     // TC link key exchange procedure (BDB 10.2.5): REQUEST-KEY ->
     // TRANSPORT-KEY -> VERIFY-KEY -> CONFIRM-KEY; the receive loop consumes
     // the Trust Center's replies, this only drives the timing
-    async fn tc_link_key_exchange<M: Mlme>(
+    async fn tc_link_key_exchange<M: Mlme, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M>,
+        device: &ZigbeeDevice<M, D>,
         delay: &mut impl DelayNs,
     ) -> Result<(), NetworkError> {
         // arm the stack: only now are Transport-Key/Confirm-Key honored, so
@@ -310,9 +310,9 @@ impl BaseDeviceBehavior {
         result
     }
 
-    async fn run_tc_link_key_exchange<M: Mlme>(
+    async fn run_tc_link_key_exchange<M: Mlme, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M>,
+        device: &ZigbeeDevice<M, D>,
         delay: &mut impl DelayNs,
     ) -> Result<(), NetworkError> {
         let tc_short = ShortAddress(0x0000);
@@ -442,9 +442,9 @@ impl BaseDeviceBehavior {
 
     // BDB 10.2.5 steps 3-4: read the trust center's node descriptor, retrying
     // until bdbTCLinkKeyExchangeAttemptsMax attempts are spent
-    async fn request_trust_center_node_desc<M: Mlme>(
+    async fn request_trust_center_node_desc<M: Mlme, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M>,
+        device: &ZigbeeDevice<M, D>,
         delay: &mut impl DelayNs,
         tc_short: ShortAddress,
     ) -> Option<NodeDescRsp> {
@@ -561,18 +561,19 @@ mod tests {
     }
 
     // returns immediately, so block_on never sees Pending
+    #[derive(Clone)]
     struct NoopDelay;
 
     impl DelayNs for NoopDelay {
         async fn delay_ns(&mut self, _ns: u32) {}
     }
 
-    fn make_device(device_type: LogicalType) -> ZigbeeDevice<MockMlme> {
+    fn make_device(device_type: LogicalType) -> ZigbeeDevice<MockMlme, NoopDelay> {
         let mut mac = MockMlme::new();
         mac.expect_ieee_address()
             .return_const(IeeeAddress(0xa4c1_0000_0000_0001));
         mac.expect_random_u32().return_const(0u32);
-        let nlme = Nlme::new(mac);
+        let nlme = Nlme::new(mac, NoopDelay);
         let config = Config {
             device_type,
             ..Config::default()

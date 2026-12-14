@@ -19,8 +19,8 @@
 //! the loops against it:
 //!
 //! ```ignore
-//! let stack = STACK.init(Stack::new(mac, config, handler, storage));
-//! spawner.spawn(stack_task(stack));  // stack.run(Delay): commission, then stay on
+//! let stack = STACK.init(Stack::new(mac, Delay, config, handler, storage));
+//! spawner.spawn(stack_task(stack));  // stack.run(): commission, then stay on
 //! stack.wait_until_joined().await;   // ready to talk to the network
 //! ```
 //!

@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+use embassy_time::Delay;
 use embassy_time::Timer;
 use esp_alloc as _;
 use esp_backtrace as _;
@@ -32,7 +33,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let ieee802154 = Ieee802154::new(peripherals.IEEE802154).expect("init 802.15.4 radio");
     let mac = EspMlme::new(ieee802154, Default::default());
 
-    let nwk = Nlme::new(mac);
+    let nwk = Nlme::new(mac, Delay);
 
     println!("Starting network discovery, channels: {CHANNELS:?}, duration: {SCAN_DURATION}");
     match nwk.network_discovery(CHANNELS, SCAN_DURATION).await {
