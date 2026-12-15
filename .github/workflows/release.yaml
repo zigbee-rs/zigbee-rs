@@ -1,0 +1,88 @@
+# Turns a pushed tag into a GitHub release whose notes are generated from the
+# conventional commits between it and the previous release (see cliff.toml).
+#
+# This does not publish to crates.io — that stays manual, one crate at a time in
+# dependency order, in publish.yaml. Run this after those have gone out, so the
+# release notes describe something people can actually install.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # also lets an existing tag be filled in after the fact: v0.1.0 was published
+  # to crates.io in September 2026 and never got a release
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (must already exist)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Render the notes to the run summary without creating a release'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve the tag
+        id: tag
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # a tag like v0.2.0-rc.1 is a prerelease; v0.2.0 is not
+          case "$tag" in
+            *-*) echo "prerelease=true"  >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      # the whole history and every tag: git-cliff needs the previous release to
+      # know where this one starts
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Generate the release notes
+        uses: orhun/git-cliff-action@v4
+        id: cliff
+        with:
+          config: cliff.toml
+          # --current: only the commits belonging to the checked-out tag.
+          # --strip all: a release body, not a changelog document.
+          args: --current --strip all
+        env:
+          OUTPUT: NOTES.md
+
+      - name: Show the notes
+        run: |
+          {
+            echo "## Release notes for ${{ steps.tag.outputs.tag }}"
+            echo
+            cat "${{ steps.cliff.outputs.changelog }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # creating a release against a tag that does not exist would silently make
+      # one from the default branch, which is why --verify-tag is here
+      - name: Create the release
+        if: inputs.dry_run != true
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" \
+            --verify-tag \
+            --title "${{ steps.tag.outputs.tag }}" \
+            --notes-file "${{ steps.cliff.outputs.changelog }}" \
+            ${{ steps.tag.outputs.prerelease == 'true' && '--prerelease' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
