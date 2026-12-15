@@ -24,9 +24,17 @@ body = """
 {% if commit.remote.pr_number %} (#{{ commit.remote.pr_number }}){% endif %}
 {% endfor %}\
 {% endfor %}\
+{% if github.contributors | length > 0 %}
+### 👥 Contributors
+
+{% for contributor in github.contributors | sort(attribute="pr_numbers.0") %}\
+- @{{ contributor.username }} ({{ contributor.pr_numbers | length }} PR{{ contributor.pr_numbers | length | pluralize }})
+{% endfor %}\
+{% endif %}\
 {% set new = github.contributors | filter(attribute="is_first_time", value=true) | sort(attribute="pr_numbers.0") %}\
 {% if new | length > 0 %}
-### New contributors
+### 🌱 New Contributors
+
 {% for contributor in new %}\
 {% set first_pr = contributor.pr_numbers | first %}\
 - @{{ contributor.username }} made their first contribution in #{{ first_pr }}
@@ -42,7 +50,7 @@ trim = true
 
 # git-cliff asks the API which pull request each commit came in through, and
 # which authors had none before — that is where the `(#123)` on each line and
-# the whole "New contributors" section come from. Needs a token with
+# the two contributor sections come from. Needs a token with
 # `pull-requests: read` (the workflow passes github.token; locally export
 # GITHUB_TOKEN). A release body autolinks `#123` and `@name`, so no URLs are
 # spelled out.
