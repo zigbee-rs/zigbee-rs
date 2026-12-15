@@ -13,6 +13,7 @@
 //! * reception control
 //! * routing
 
+use core::cmp::Reverse;
 use core::slice;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::AtomicU32;
@@ -106,6 +107,10 @@ const RESPONSE_WAIT_US: u32 = A_RESPONSE_WAIT_TIME * 16;
 // timeout was negotiated or it already expired
 const PARENT_TIMEOUT_INACTIVE: u32 = 0;
 
+fn timeout_ms(timeout_enum: u8) -> Option<u32> {
+    end_device_timeout_request::timeout_seconds(timeout_enum).map(|s| s.saturating_mul(1000))
+}
+
 // consecutive transmit failures classifying the link to the parent as failed
 // (3.6.3.7 leaves the counting scheme to the implementer)
 const MAX_PARENT_TRANSMIT_FAILURES: u8 = 3;
@@ -150,6 +155,9 @@ pub struct Nlme<M, D> {
     nwk_seq: AtomicU8,
     // requested timeout enum awaiting a response (3.6.10.2); 0xff = none
     pending_timeout_request: AtomicU8,
+    // timeout enum the parent accepted (3.6.10.2); 0xff = none. volatile: every
+    // join and rejoin negotiates it anew
+    negotiated_timeout: AtomicU8,
     // remaining time before the parent is assumed to have aged this device out
     // (3.6.10.6); the parent's neighbor entry is the only one an end device
     // tracks, and the counter is volatile, so it lives here rather than in the
@@ -209,6 +217,7 @@ where
             delay,
             nwk_seq,
             pending_timeout_request: AtomicU8::new(NO_PENDING_TIMEOUT),
+            negotiated_timeout: AtomicU8::new(NO_PENDING_TIMEOUT),
             parent_timeout_remaining_ms: AtomicU32::new(PARENT_TIMEOUT_INACTIVE),
             rejoin_response: Signal::new(),
             timeout_response: Signal::new(),
@@ -438,6 +447,25 @@ where
     /// and keeps its own default, leaving this device without a keepalive
     /// method.
     pub async fn negotiate_end_device_timeout(&self) -> Result<bool, NetworkError> {
+        let result = self.exchange_end_device_timeout().await;
+        let keepalive_interval_s = self.keepalive_interval_ms().map(|ms| ms / 1000);
+        if let Some(timeout_ms) = self.negotiated_timeout_ms() {
+            defmt_or_log::info!(
+                "[NWK] end-device timeout negotiated: {}s, keepalive {:?} every {:?}s",
+                timeout_ms / 1000,
+                self.keepalive_method(),
+                keepalive_interval_s
+            );
+        } else {
+            defmt_or_log::info!(
+                "[NWK] no end-device timeout negotiated, link check every {:?}s from nwkEndDeviceTimeoutDefault",
+                keepalive_interval_s
+            );
+        }
+        result
+    }
+
+    async fn exchange_end_device_timeout(&self) -> Result<bool, NetworkError> {
         // armed before tx since the rx loop may deliver the response first
         self.timeout_response.reset();
         self.send_end_device_timeout_request().await?;
@@ -479,11 +507,10 @@ where
     /// Bit 0 of `nwkParentInformation` takes precedence over bit 1; without a
     /// negotiated timeout no keepalive is sent.
     pub fn keepalive_method(&self) -> KeepaliveMethod {
-        let nib = self.nib();
-        if end_device_timeout_request::timeout_seconds(nib.end_device_timeout()).is_none() {
+        if self.negotiated_timeout_ms().is_none() {
             return KeepaliveMethod::None;
         }
-        let parent_information = nib.parent_information();
+        let parent_information = self.nib().parent_information();
         if parent_information & EndDeviceTimeoutResponse::MAC_DATA_POLL_KEEPALIVE != 0 {
             KeepaliveMethod::MacDataPoll
         } else if parent_information & EndDeviceTimeoutResponse::TIMEOUT_REQUEST_KEEPALIVE != 0 {
@@ -494,17 +521,21 @@ where
     }
 
     /// Recommended interval between keepalives in milliseconds: three
-    /// keepalives per negotiated Device Timeout period (3.6.10.3).
+    /// keepalives per Device Timeout period (3.6.10.3).
     ///
-    /// Returns `None` when no timeout was negotiated with the parent.
+    /// The period is the one negotiated with the parent, or
+    /// `nwkEndDeviceTimeoutDefault` while none is. Returns `None` when neither
+    /// names a valid timeout.
     pub fn keepalive_interval_ms(&self) -> Option<u32> {
-        Some(self.negotiated_timeout_ms()? / 3)
+        let timeout_ms = self
+            .negotiated_timeout_ms()
+            .or_else(|| timeout_ms(self.nib().end_device_timeout_default()))?;
+        Some(timeout_ms / 3)
     }
 
-    // negotiated Device Timeout period in milliseconds (Table 3.52)
+    // negotiated Device Timeout period (Table 3.52)
     fn negotiated_timeout_ms(&self) -> Option<u32> {
-        let seconds = end_device_timeout_request::timeout_seconds(self.nib().end_device_timeout())?;
-        Some(seconds.saturating_mul(1000))
+        timeout_ms(self.negotiated_timeout.load(Ordering::Relaxed))
     }
 
     /// Send an End Device Timeout Request as keepalive and await the parent's
@@ -794,10 +825,16 @@ where
             }
         }
 
-        // nwkStackProfile == 1 prefers minimum depth (3.6.1.4.1.1)
-        if stack_profile == 1 {
-            candidates.sort_unstable_by_key(|&i| table[i].depth);
-        }
+        // nwkStackProfile == 1 prefers minimum depth; the remaining choice is
+        // free (3.6.1.4.1.1), so the strongest link goes first
+        candidates.sort_unstable_by_key(|&i| {
+            let depth = if stack_profile == 1 {
+                table[i].depth
+            } else {
+                0
+            };
+            (depth, Reverse(table[i].lqi))
+        });
 
         candidates
     }
@@ -839,9 +876,9 @@ where
     }
 
     fn reset_parent_negotiation(&self) {
-        let nib = self.nib();
-        nib.update_parent_information(|value| *value = 0);
-        nib.update_end_device_timeout(|value| *value = NO_PENDING_TIMEOUT);
+        self.nib().update_parent_information(|value| *value = 0);
+        self.negotiated_timeout
+            .store(NO_PENDING_TIMEOUT, Ordering::Relaxed);
         self.parent_timeout_remaining_ms
             .store(PARENT_TIMEOUT_INACTIVE, Ordering::Relaxed);
     }
@@ -1038,14 +1075,14 @@ where
                 if response.status == EndDeviceTimeoutResponse::STATUS_SUCCESS
                     && pending != NO_PENDING_TIMEOUT
                 {
-                    let nib = self.nib();
-                    nib.update_parent_information(|value| *value = response.parent_information);
-                    nib.update_end_device_timeout(|value| *value = pending);
+                    self.nib()
+                        .update_parent_information(|value| *value = response.parent_information);
+                    self.negotiated_timeout.store(pending, Ordering::Relaxed);
                     // the parent restarted its timeout counter for this device
                     // (3.6.10.5), so the local one follows (3.6.10.6)
                     self.refresh_parent_timeout();
-                    defmt_or_log::info!(
-                        "[NWK] end-device timeout negotiated: enum={}, parent_information={:#04x}",
+                    defmt_or_log::debug!(
+                        "[NWK] end-device timeout accepted: enum={}, parent_information={:#04x}",
                         pending,
                         response.parent_information
                     );
@@ -2188,6 +2225,33 @@ mod tests {
     }
 
     #[test]
+    fn select_parent_prefers_the_strongest_link() {
+        let (_guard, nlme) = make_nlme(MockMlme::new());
+        nlme.nib().update_stack_profile(|value| *value = 1);
+
+        let mut table = StorageVec::new();
+        table
+            .push(make_neighbor(0xAAAA, 0x0000, 0x1234, 35, 2))
+            .unwrap();
+        table
+            .push(make_neighbor(0xAAAA, 0x0001, 0x1234, 66, 2))
+            .unwrap();
+        table
+            .push(make_neighbor(0xAAAA, 0x0002, 0x1234, 40, 1))
+            .unwrap();
+        nlme.nib().update_neighbor_table(|value| *value = table);
+
+        // stack profile 1: minimum depth first, then the strongest link
+        let candidates = nlme.select_rejoin_candidates(IeeeAddress(0x1234), false);
+        assert_eq!(candidates.as_slice(), &[2, 1, 0]);
+
+        // otherwise depth is no criterion
+        nlme.nib().update_stack_profile(|value| *value = 2);
+        let candidates = nlme.select_rejoin_candidates(IeeeAddress(0x1234), false);
+        assert_eq!(candidates.as_slice(), &[1, 2, 0]);
+    }
+
+    #[test]
     fn select_parent_filters_not_permitting_join() {
         let (_guard, nlme) = make_nlme(MockMlme::new());
 
@@ -2812,7 +2876,7 @@ mod tests {
 
         let nib = nlme.nib();
         assert_eq!(nib.parent_information(), 0b011);
-        assert_eq!(nib.end_device_timeout(), 0x03);
+        assert_eq!(nlme.negotiated_timeout.load(Ordering::Relaxed), 0x03);
         // pending request consumed
         assert_eq!(
             nlme.pending_timeout_request.load(Ordering::Relaxed),
@@ -2835,7 +2899,10 @@ mod tests {
 
         let nib = nlme.nib();
         assert_eq!(nib.parent_information(), 0x00);
-        assert_eq!(nib.end_device_timeout(), NO_PENDING_TIMEOUT);
+        assert_eq!(
+            nlme.negotiated_timeout.load(Ordering::Relaxed),
+            NO_PENDING_TIMEOUT
+        );
     }
 
     #[test]
@@ -2852,7 +2919,10 @@ mod tests {
 
         let nib = nlme.nib();
         assert_eq!(nib.parent_information(), 0x00);
-        assert_eq!(nib.end_device_timeout(), NO_PENDING_TIMEOUT);
+        assert_eq!(
+            nlme.negotiated_timeout.load(Ordering::Relaxed),
+            NO_PENDING_TIMEOUT
+        );
     }
 
     #[test]
@@ -3101,11 +3171,12 @@ mod tests {
         let (_guard, nlme) = make_nlme(MockMlme::new());
         let nib = nlme.nib();
 
-        // not negotiated
+        // not negotiated: keepalives follow nwkEndDeviceTimeoutDefault (256 min)
         assert_eq!(nlme.negotiated_poll_interval_ms(), None);
+        assert_eq!(nlme.keepalive_interval_ms(), Some(15_360_000 / 3));
 
         // negotiated 2 min with MAC data poll keepalive: 120 s / 3 = 40 s
-        nib.update_end_device_timeout(|value| *value = 1);
+        nlme.negotiated_timeout.store(1, Ordering::Relaxed);
         nib.update_parent_information(|value| {
             *value = EndDeviceTimeoutResponse::MAC_DATA_POLL_KEEPALIVE;
         });
@@ -3126,7 +3197,7 @@ mod tests {
         // no negotiated timeout
         assert_eq!(nlme.keepalive_method(), KeepaliveMethod::None);
 
-        nib.update_end_device_timeout(|value| *value = 1);
+        nlme.negotiated_timeout.store(1, Ordering::Relaxed);
         nib.update_parent_information(|value| {
             *value = EndDeviceTimeoutResponse::TIMEOUT_REQUEST_KEEPALIVE;
         });
@@ -3151,7 +3222,7 @@ mod tests {
         assert!(nlme.take_nwk_status_indication().is_none());
 
         // 10 s timeout, refreshed by the negotiation
-        nib.update_end_device_timeout(|value| *value = 0);
+        nlme.negotiated_timeout.store(0, Ordering::Relaxed);
         nib.update_parent_information(|value| {
             *value = EndDeviceTimeoutResponse::MAC_DATA_POLL_KEEPALIVE;
         });
@@ -3180,7 +3251,7 @@ mod tests {
         let (_guard, nlme) = make_nlme(mac);
         seed_joined_nib(&nlme);
         let nib = nlme.nib();
-        nib.update_end_device_timeout(|value| *value = 1);
+        nlme.negotiated_timeout.store(1, Ordering::Relaxed);
         nib.update_parent_information(|value| {
             *value = EndDeviceTimeoutResponse::TIMEOUT_REQUEST_KEEPALIVE;
         });
@@ -3222,7 +3293,7 @@ mod tests {
         let nib = nlme.nib();
         // request and negotiate the 120 s timeout enumeration
         nib.update_end_device_timeout_default(|value| *value = 1);
-        nib.update_end_device_timeout(|value| *value = 1);
+        nlme.negotiated_timeout.store(1, Ordering::Relaxed);
         nib.update_parent_information(|value| {
             *value = EndDeviceTimeoutResponse::TIMEOUT_REQUEST_KEEPALIVE;
         });

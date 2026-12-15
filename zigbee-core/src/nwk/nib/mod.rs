@@ -317,11 +317,7 @@ construct_ib! {
         #[storage_key = 37]
         #[setter = update_end_device_timeout_default]
         end_device_timeout_default: u8 = 0x08,
-        // negotiated timeout enumeration (3.6.10.2); 0xff = not negotiated
-        #[cell = atomic]
-        #[storage_key = 39]
-        #[setter = update_end_device_timeout]
-        end_device_timeout: u8 = 0xff,
+        // storage key 39 is retired: it held the negotiated end-device timeout
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
