@@ -9,6 +9,7 @@
 
 use zigbee_core::apl::descriptors::DeviceDescriptors;
 use zigbee_core::apl::descriptors::node_descriptor::MacCapabilities;
+use zigbee_core::nwk::frame::command::end_device_timeout_request::EndDeviceTimeout;
 use zigbee_core::nwk::nib::CapabilityInformation;
 use zigbee_core::zdo::config::DiscoveryType;
 use zigbee_types::IeeeAddress;
@@ -60,17 +61,19 @@ pub struct TimingConfig {
     /// (~7.68 s). Capped at the negotiated keepalive interval when the parent
     /// tracks data polls as keepalives.
     pub poll_interval_ms: u32,
-    /// Keepalive period used until one is negotiated with the parent
-    /// (3.6.10.3 leaves the period to the manufacturer); the negotiated
-    /// timeout takes over as soon as there is one.
-    pub default_keepalive_interval_ms: u32,
+    /// End-device timeout requested from the parent after every join and
+    /// rejoin (`nwkEndDeviceTimeoutDefault`, 3.6.10.2). The parent drops this
+    /// device once it hears nothing for that long, and this device assumes
+    /// the parent lost after the same time without an acknowledged keepalive.
+    /// Keepalives are sent three times per period.
+    pub end_device_timeout: EndDeviceTimeout,
 }
 
 impl Default for TimingConfig {
     fn default() -> Self {
         Self {
             poll_interval_ms: 1_000,
-            default_keepalive_interval_ms: 60_000,
+            end_device_timeout: EndDeviceTimeout::default(),
         }
     }
 }

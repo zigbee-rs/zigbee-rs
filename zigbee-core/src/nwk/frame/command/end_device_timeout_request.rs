@@ -18,6 +18,37 @@ impl_byte! {
     }
 }
 
+/// Requested Timeout Enumeration: how long the parent keeps an end device
+/// it has not heard from (Table 3.52).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum EndDeviceTimeout {
+    Seconds10 = 0,
+    Minutes2 = 1,
+    Minutes4 = 2,
+    Minutes8 = 3,
+    Minutes16 = 4,
+    Minutes32 = 5,
+    Minutes64 = 6,
+    Minutes128 = 7,
+    /// Default of `nwkEndDeviceTimeoutDefault`.
+    #[default]
+    Minutes256 = 8,
+    Minutes512 = 9,
+    Minutes1024 = 10,
+    Minutes2048 = 11,
+    Minutes4096 = 12,
+    Minutes8192 = 13,
+    Minutes16384 = 14,
+}
+
+impl From<EndDeviceTimeout> for u8 {
+    fn from(timeout: EndDeviceTimeout) -> Self {
+        timeout as Self
+    }
+}
+
 /// Convert a Requested Timeout Enumeration value into seconds (Table 3.52).
 ///
 /// Returns `None` for values outside the valid range 0–14.

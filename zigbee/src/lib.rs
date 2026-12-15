@@ -59,6 +59,7 @@ pub use zigbee_core::apl;
 pub use zigbee_core::aps;
 /// Network layer (NWK): the NIB, the NLME and the network frames.
 pub use zigbee_core::nwk;
+pub use zigbee_core::nwk::frame::command::end_device_timeout_request::EndDeviceTimeout;
 /// Security services: keys, the trust center and the frame protection.
 pub use zigbee_core::security;
 /// Persistence of the information bases.

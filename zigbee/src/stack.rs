@@ -21,6 +21,7 @@ use zigbee_core::zdo::ClusterRequestHandler;
 use zigbee_core::zdo::RejoinScan;
 use zigbee_core::zdo::ZigbeeDevice;
 use zigbee_mac::mlme::Mlme;
+use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 use zigbee_types::select;
 
@@ -83,6 +84,12 @@ where
         let device = ZigbeeDevice::new(config.zdo(), Nlme::new(mac, delay.clone()));
         let bdb = BaseDeviceBehavior::new(config.zdo());
         bdb.set_tc_link_key_exchange(config.device().tc_link_key_exchange);
+        let timeout = u8::from(config.timing().end_device_timeout);
+        let nib = nib::get_ref();
+        // skip an unchanged value, which would only cost a flash write per boot
+        if nib.end_device_timeout_default() != timeout {
+            nib.update_end_device_timeout_default(|value| *value = timeout);
+        }
         Self {
             device,
             delay,
@@ -170,6 +177,14 @@ const fn rejoin_may_succeed_later(status: NlmeJoinStatus) -> bool {
         | NlmeJoinStatus::InvalidRequest
         | NlmeJoinStatus::PanAccessDenied => false,
     }
+}
+
+// the radio link failed rather than the network refusing the device
+const fn link_dropped(error: &NetworkError) -> bool {
+    matches!(
+        error,
+        NetworkError::MacError(_) | NetworkError::ParentLinkFailure | NetworkError::NoTransportKey
+    )
 }
 
 /// The delays of a [`RejoinConfig`], one per retry.
@@ -432,9 +447,12 @@ where
         Ok(confirm)
     }
 
+    // a link that drops right after the parent accepted the rejoin fails the
+    // follow-up exchanges; that is retried like an unanswered rejoin
     async fn scanning_rejoin(&self) -> Result<NlmeJoinConfirm, NetworkError> {
         let network = self.config.network();
-        self.device
+        let result = self
+            .device
             .rejoin(
                 network.extended_pan_id,
                 RejoinScan::Channels {
@@ -442,7 +460,21 @@ where
                     scan_duration: network.scan_duration,
                 },
             )
-            .await
+            .await;
+        match result {
+            Err(e) if link_dropped(&e) => {
+                defmt_or_log::warn!("[APP] rejoin did not complete: {:?}", e);
+                Ok(NlmeJoinConfirm {
+                    status: NlmeJoinStatus::MacError,
+                    network_address: ShortAddress(0xffff),
+                    extended_pan_id: IeeeAddress(0),
+                    channel: 0,
+                    enhanced_beacon_type: false,
+                    mac_interface_index: 0,
+                })
+            }
+            result => result,
+        }
     }
 
     /// Run the receive/dispatch loop forever.
@@ -521,19 +553,21 @@ where
         delay: &mut impl DelayNs,
     ) -> Result<NlmeJoinConfirm, NetworkError> {
         let device = &self.device;
-        let config = &self.config;
         loop {
-            let interval = device
-                .nlme()
-                .keepalive_interval_ms()
-                .unwrap_or(config.timing().default_keepalive_interval_ms);
+            let interval = device.nlme().keepalive_interval_ms();
             // a leave cannot wait out this interval: it is a third of the
-            // negotiated end-device timeout (3.6.10.3), which the default
-            // requested enumeration of 8 makes 256 minutes (Table 3.52)
+            // end-device timeout (3.6.10.3), which the default enumeration of
+            // 8 makes 256 minutes (Table 3.52)
             let leave_asked_for_rejoin = select! {
                 // first, so a leave arriving as the interval runs out still counts
                 () = device.wait_rejoin_request() => true,
-                () = delay.delay_ms(interval) => false,
+                () = async {
+                    // without a valid timeout only a leave ends the wait
+                    match interval {
+                        Some(interval) => delay.delay_ms(interval).await,
+                        None => core::future::pending().await,
+                    }
+                } => false,
             };
 
             // a device told to leave has nothing left to probe
@@ -582,6 +616,9 @@ where
         let rx_on_when_idle = nib::get_ref()
             .capability_information()
             .receiver_on_when_idle();
+
+        defmt_or_log::trace!("[APP] send keepalive, method={:?}", nlme.keepalive_method());
+
         let result = match nlme.keepalive_method() {
             // every acknowledged rx loop poll restarts the local timeout, so
             // only age it here (3.6.10.6)
@@ -628,6 +665,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use zigbee_mac::mlme::MacError;
+
     use super::*;
 
     const NETWORK: u64 = 0x00124b002a9a7166;
@@ -650,6 +689,17 @@ mod tests {
     #[test]
     fn a_remembered_network_without_an_identifier_does_not_match() {
         assert!(!epid_matches(NETWORK, ANY_EXTENDED_PAN_ID));
+    }
+
+    // a link lost after the parent accepted the rejoin must not take the
+    // device off the network for good
+    #[test]
+    fn a_dropped_link_is_retried_but_a_broken_frame_is_not() {
+        assert!(link_dropped(&NetworkError::MacError(MacError::NoAck)));
+        assert!(link_dropped(&NetworkError::ParentLinkFailure));
+        assert!(link_dropped(&NetworkError::NoTransportKey));
+        assert!(!link_dropped(&NetworkError::ParseError));
+        assert!(!link_dropped(&NetworkError::NotJoined));
     }
 
     // the configured count includes the attempt that already failed
