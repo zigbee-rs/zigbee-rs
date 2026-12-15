@@ -6,8 +6,9 @@
 #
 # Try it without CI:
 #   cargo install git-cliff
-#   git-cliff --unreleased --strip all     # what the next tag would say
-#   git-cliff --current   --strip all      # what the checked-out tag says
+#   export GITHUB_TOKEN="$(gh auth token)"   # for #PR and the contributor list
+#   git-cliff --unreleased --strip all       # what the next tag would say
+#   git-cliff --current   --strip all        # what the checked-out tag says
 
 [changelog]
 header = ""
@@ -18,10 +19,19 @@ body = """
 ### {{ group | striptags | trim }}
 
 {% for commit in commits %}\
-- {% if commit.scope %}**{{ commit.scope }}**: {% endif %}\
-{{ commit.message | split(pat="\n") | first | trim | upper_first }}
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}\
+{{ commit.message | split(pat="\n") | first | trim | upper_first }}\
+{% if commit.remote.pr_number %} (#{{ commit.remote.pr_number }}){% endif %}
 {% endfor %}\
 {% endfor %}\
+{% set new = github.contributors | filter(attribute="is_first_time", value=true) | sort(attribute="pr_numbers.0") %}\
+{% if new | length > 0 %}
+### New contributors
+{% for contributor in new %}\
+{% set first_pr = contributor.pr_numbers | first %}\
+- @{{ contributor.username }} made their first contribution in #{{ first_pr }}
+{% endfor %}\
+{% endif %}\
 {% if version and previous.version %}
 
 **Full changelog**: [{{ previous.version }}...{{ version }}](https://github.com/zigbee-rs/zigbee-rs/compare/{{ previous.version }}...{{ version }})
@@ -29,6 +39,16 @@ body = """
 """
 footer = ""
 trim = true
+
+# git-cliff asks the API which pull request each commit came in through, and
+# which authors had none before — that is where the `(#123)` on each line and
+# the whole "New contributors" section come from. Needs a token with
+# `pull-requests: read` (the workflow passes github.token; locally export
+# GITHUB_TOKEN). A release body autolinks `#123` and `@name`, so no URLs are
+# spelled out.
+[remote.github]
+owner = "zigbee-rs"
+repo = "zigbee-rs"
 
 [git]
 conventional_commits = true
@@ -40,9 +60,14 @@ filter_commits = false
 topo_order = false
 sort_commits = "oldest"
 
-# `(#123)` is how a squash merge names the pull request; make it a link
+# A squash merge already ends the subject with `(#123)`, a direct push does not.
+# Strip it and let the template put it back from the API, so every line looks
+# the same either way.
+# Deliberately only spaces/tabs around it: a greedy \s* would swallow the blank
+# line that separates subject from body, and the conventional parser needs that
+# line (without it every commit renders with its `feat(x):` prefix intact).
 commit_preprocessors = [
-  { pattern = '\(#(\d+)\)', replace = "([#${1}](https://github.com/zigbee-rs/zigbee-rs/pull/${1}))" },
+  { pattern = '(?m)[ \t]*\(#\d+\)[ \t]*$', replace = "" },
 ]
 
 commit_parsers = [
@@ -50,17 +75,17 @@ commit_parsers = [
   { message = "^(feat|chore)(\\(.*\\))?: release", skip = true },
   { message = "^Merge (branch|pull request)", skip = true },
 
-  { body = ".*BREAKING CHANGE", group = "<!-- 0 -->Breaking changes" },
-  { message = "^feat",          group = "<!-- 1 -->Features" },
-  { message = "^fix",           group = "<!-- 2 -->Bug fixes" },
-  { message = "^perf",          group = "<!-- 3 -->Performance" },
-  { message = "^refactor",      group = "<!-- 4 -->Refactor" },
-  { message = "^docs",          group = "<!-- 5 -->Documentation" },
-  { message = "^test",          group = "<!-- 6 -->Testing" },
-  { message = "^(build|ci)",    group = "<!-- 7 -->Build and CI" },
-  { message = "^chore",         group = "<!-- 8 -->Miscellaneous" },
+  { body = ".*BREAKING CHANGE", group = "<!-- 0 -->💥 Breaking changes" },
+  { message = "^feat",          group = "<!-- 1 -->🚀 Features" },
+  { message = "^fix",           group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "^perf",          group = "<!-- 3 -->⚡ Performance" },
+  { message = "^refactor",      group = "<!-- 4 -->🚜 Refactor" },
+  { message = "^docs",          group = "<!-- 5 -->📚 Documentation" },
+  { message = "^test",          group = "<!-- 6 -->🧪 Testing" },
+  { message = "^(build|ci)",    group = "<!-- 7 -->📦 Build and CI" },
+  { message = "^chore",         group = "<!-- 8 -->⚙️ Miscellaneous Tasks" },
   # the pre-convention strays land here instead of vanishing
-  { message = ".*",             group = "<!-- 8 -->Miscellaneous" },
+  { message = ".*",             group = "<!-- 8 -->⚙️ Miscellaneous Tasks" },
 ]
 
 # only full releases cut a GitHub release; the 2025 alpha tags stay out of the

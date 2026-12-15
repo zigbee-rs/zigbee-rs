@@ -28,8 +28,12 @@ env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
 
+# naming any permission sets every other one to none, so pull-requests has to be
+# listed: git-cliff reads the pull requests to attribute each line to its author
+# and to work out who is contributing for the first time
 permissions:
   contents: write
+  pull-requests: read
 
 jobs:
   release:
@@ -55,11 +59,22 @@ jobs:
           ref: ${{ steps.tag.outputs.tag }}
           fetch-depth: 0
 
+      # the checkout above is the tag's tree, which for an older tag predates
+      # cliff.toml — git-cliff then silently falls back to its own default
+      # template. Always render with the template the default branch has now.
+      - name: Take the notes template from the default branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: cliff.toml
+          sparse-checkout-cone-mode: false
+          path: .release-template
+
       - name: Generate the release notes
         uses: orhun/git-cliff-action@v4
         id: cliff
         with:
-          config: cliff.toml
+          config: .release-template/cliff.toml
           # --current: only the commits belonging to the checked-out tag.
           # --strip all: a release body, not a changelog document.
           args: --current --strip all
@@ -75,14 +90,21 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # creating a release against a tag that does not exist would silently make
-      # one from the default branch, which is why --verify-tag is here
-      - name: Create the release
+      # one from the default branch, which is why --verify-tag is here. Re-running
+      # for a tag that already has a release rewrites its notes instead of failing.
+      - name: Create or update the release
         if: inputs.dry_run != true
         run: |
-          gh release create "${{ steps.tag.outputs.tag }}" \
-            --verify-tag \
-            --title "${{ steps.tag.outputs.tag }}" \
-            --notes-file "${{ steps.cliff.outputs.changelog }}" \
-            ${{ steps.tag.outputs.prerelease == 'true' && '--prerelease' || '' }}
+          tag="${{ steps.tag.outputs.tag }}"
+          notes="${{ steps.cliff.outputs.changelog }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --verify-tag --notes-file "$notes"
+          else
+            gh release create "$tag" \
+              --verify-tag \
+              --title "$tag" \
+              --notes-file "$notes" \
+              ${{ steps.tag.outputs.prerelease == 'true' && '--prerelease' || '' }}
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
