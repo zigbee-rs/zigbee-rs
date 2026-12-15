@@ -1,0 +1,68 @@
+# git-cliff: release notes from the conventional commits this project uses.
+#
+# Rendered by .github/workflows/release.yaml, which runs
+# `git-cliff --current --strip all` on the tag being released, so what comes out
+# is a release body — no document header, no footer, no "Unreleased" section.
+#
+# Try it without CI:
+#   cargo install git-cliff
+#   git-cliff --unreleased --strip all     # what the next tag would say
+#   git-cliff --current   --strip all      # what the checked-out tag says
+
+[changelog]
+header = ""
+# `group_by` sorts its keys, so the groups below are numbered and the number is
+# stripped back out here. Renaming a group means renaming it in both places.
+body = """
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+
+{% for commit in commits %}\
+- {% if commit.scope %}**{{ commit.scope }}**: {% endif %}\
+{{ commit.message | split(pat="\n") | first | trim | upper_first }}
+{% endfor %}\
+{% endfor %}\
+{% if version and previous.version %}
+
+**Full changelog**: [{{ previous.version }}...{{ version }}](https://github.com/zigbee-rs/zigbee-rs/compare/{{ previous.version }}...{{ version }})
+{% endif %}
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = true
+# a handful of early commits predate the convention; keep them rather than
+# silently dropping work from the notes
+filter_unconventional = false
+split_commits = false
+filter_commits = false
+topo_order = false
+sort_commits = "oldest"
+
+# `(#123)` is how a squash merge names the pull request; make it a link
+commit_preprocessors = [
+  { pattern = '\(#(\d+)\)', replace = "([#${1}](https://github.com/zigbee-rs/zigbee-rs/pull/${1}))" },
+]
+
+commit_parsers = [
+  # release bumps are bookkeeping, not a change anyone reads about
+  { message = "^(feat|chore)(\\(.*\\))?: release", skip = true },
+  { message = "^Merge (branch|pull request)", skip = true },
+
+  { body = ".*BREAKING CHANGE", group = "<!-- 0 -->Breaking changes" },
+  { message = "^feat",          group = "<!-- 1 -->Features" },
+  { message = "^fix",           group = "<!-- 2 -->Bug fixes" },
+  { message = "^perf",          group = "<!-- 3 -->Performance" },
+  { message = "^refactor",      group = "<!-- 4 -->Refactor" },
+  { message = "^docs",          group = "<!-- 5 -->Documentation" },
+  { message = "^test",          group = "<!-- 6 -->Testing" },
+  { message = "^(build|ci)",    group = "<!-- 7 -->Build and CI" },
+  { message = "^chore",         group = "<!-- 8 -->Miscellaneous" },
+  # the pre-convention strays land here instead of vanishing
+  { message = ".*",             group = "<!-- 8 -->Miscellaneous" },
+]
+
+# only full releases cut a GitHub release; the 2025 alpha tags stay out of the
+# way so a release's commit range is not chopped up by them
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
