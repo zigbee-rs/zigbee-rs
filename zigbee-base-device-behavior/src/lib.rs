@@ -65,7 +65,7 @@ use zigbee_core::nwk::nlme::management::RejoinNetwork;
 use zigbee_core::security::primitives::HmacAes128Mmo;
 use zigbee_core::zdo::RejoinScan;
 use zigbee_core::zdo::ZigbeeDevice;
-use zigbee_core::zdp::descriptor::NodeDescRsp;
+use zigbee_core::zdp::discovery::NodeDescRsp;
 use zigbee_mac::mlme::MacConfig;
 use zigbee_mac::mlme::Mlme;
 use zigbee_types::ByteArray;
