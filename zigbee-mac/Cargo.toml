@@ -37,8 +37,13 @@ zigbee-types = { version = "0.1.0", path = "../zigbee-types" }
 default = ["log"]
 # `defmt?/alloc` carries `Format` for the `Vec`s this feature switches to
 alloc = ["defmt?/alloc"]
+# `log` and `defmt` are mutually exclusive — `defmt-or-log` itself refuses to
+# have both of its features on at once. This one deliberately does not enable
+# `defmt-or-log/log`: with neither of its features set, its macros still follow
+# our own cfg and its `Debug2Format` falls back to plain `Debug`, which is what
+# the log path wants, and `cargo --all-features` keeps working.
 log = ["dep:log"]
-defmt = ["dep:defmt", "heapless/defmt", "zigbee-types/defmt"]
+defmt = ["dep:defmt", "defmt-or-log/defmt", "heapless/defmt", "zigbee-types/defmt"]
 
 # shared plumbing for the `esp-radio` backed IEEE 802.15.4 backend.
 esp = [

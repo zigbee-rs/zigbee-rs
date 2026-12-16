@@ -74,6 +74,60 @@ jobs:
         # to link. Keep this list in sync with the workspace features.
         run: cargo test --workspace --features log,alloc,in-memory-nib,storage
 
+      # `zigbee-mac` is excluded from the workspace, 
+      # so `--workspace` above does not run its tests.
+      - name: Run tests (zigbee-mac)
+        env:
+          CARGO_INCREMENTAL: 0
+        run: cargo test --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log
+
+  mac-backends:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # one entry per chip, plus every logging backend on the primary one.
+        # A new backend adds its own entries here (nrf52840, nrf52833).
+        features:
+          - esp32c6
+          - esp32c6,log
+          - esp32c6,defmt
+          - esp32c5,defmt
+          - esp32h2,defmt
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # the crate's own `.cargo/config.toml` pins the Espressif target, and
+      # `rust-toolchain.toml` at the repository root pins the channel for any
+      # cargo invoked from inside the crate — so the target has to be installed
+      # for that channel, the same way `publish.yaml` does it for this crate.
+      # (The config also asks for `-Z build-std`, which the pinned stable
+      # channel ignores; `rust-src` is there for when it does apply.)
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy, rust-src
+          targets: riscv32imac-unknown-none-elf
+
+      - name: Cache dependencies
+        uses: actions/cache@v5
+        env:
+          cache-name: cache-dependencies
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            zigbee-mac/target
+          key: ${{ runner.os }}-mac-backends-${{ env.cache-name }}-${{ strategy.job-index }}-${{ hashFiles('zigbee-mac/Cargo.toml') }}
+
+      - name: Run clippy
+        working-directory: zigbee-mac
+        env:
+          CARGO_INCREMENTAL: 0
+        run: cargo clippy --no-default-features --features ${{ matrix.features }} -- -D warnings
+
   coverage:
     runs-on: ubuntu-latest
     steps:
