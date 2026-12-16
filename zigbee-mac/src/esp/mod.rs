@@ -188,7 +188,10 @@ impl EspMlmeInner<'_> {
 
         let frame = self.beacon_request_frame();
         if let Err(e) = self.driver.transmit(&frame).await {
-            defmt_or_log::error!("[MLME-SCAN]: error transmitting beacon: {}", e);
+            defmt_or_log::error!(
+                "[MLME-SCAN]: error transmitting beacon: {:?}",
+                defmt_or_log::Debug2Format(&e)
+            );
         }
 
         defmt_or_log::debug!(
@@ -239,7 +242,10 @@ impl EspMlmeInner<'_> {
                 let zigbee_beacon = match payload.read_with(&mut 0, ()) {
                     Ok(zb) => zb,
                     Err(e) => {
-                        defmt_or_log::warn!("[MLME-SCAN] failed to parse zigbee beacon: {:?}", e);
+                        defmt_or_log::warn!(
+                            "[MLME-SCAN] failed to parse zigbee beacon: {:?}",
+                            defmt_or_log::Debug2Format(&e)
+                        );
                         return None;
                     }
                 };
@@ -259,7 +265,10 @@ impl EspMlmeInner<'_> {
                 })
             }
             other => {
-                defmt_or_log::debug!("[MLME-SCAN] received non-beacon frame: {:?}", other);
+                defmt_or_log::debug!(
+                    "[MLME-SCAN] received non-beacon frame: {:?}",
+                    defmt_or_log::Debug2Format(&other)
+                );
                 None
             }
         }
@@ -474,7 +483,11 @@ impl EspMlmeInner<'_> {
                     pan_descriptor.append(&mut pd);
                 }
                 Err(e) => {
-                    defmt_or_log::error!("[MLME-SCAN] error on channel {}: {}", c, e);
+                    defmt_or_log::error!(
+                        "[MLME-SCAN] error on channel {}: {:?}",
+                        c,
+                        defmt_or_log::Debug2Format(&e)
+                    );
                 }
                 _ => (),
             }

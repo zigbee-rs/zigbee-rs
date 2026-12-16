@@ -223,7 +223,11 @@ pub enum MacError {
     TxTimeout,
     #[cfg(feature = "esp")]
     #[error("radio error")]
-    RadioError(#[from] esp_radio::ieee802154::Ieee802154Error),
+    RadioError(
+        #[from]
+        #[cfg_attr(feature = "defmt", defmt(Debug2Format))]
+        esp_radio::ieee802154::Ieee802154Error,
+    ),
     #[cfg(feature = "esp")]
     #[error("timed out waiting for the radio (held by another MAC operation)")]
     RadioLockTimeout,
