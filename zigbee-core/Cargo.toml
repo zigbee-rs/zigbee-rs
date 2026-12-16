@@ -15,7 +15,6 @@ edition.workspace = true
 
 [features]
 default = ["log"]
-# `defmt?/alloc` carries `Format` for the `Vec`s this feature switches to
 alloc = ["defmt?/alloc"]
 in-memory-nib = ["alloc"]
 storage = ["dep:sequential-storage", "dep:embedded-storage-async"]
@@ -23,8 +22,6 @@ log = ["dep:log"]
 defmt = [
     "dep:defmt",
     "heapless/defmt",
-    # deliberately not `sequential-storage?/defmt`: with its `_test` feature
-    # that derives `Format` on a std `Backtrace`, which breaks `cargo test`
     "zigbee-mac/defmt",
     "zigbee-types/defmt",
 ]
@@ -51,6 +48,7 @@ zigbee-types.workspace = true
 
 [dev-dependencies]
 mockall.workspace = true
+zigbee-mac = { workspace = true, features = ["mock"] }
 sequential-storage = { workspace = true, features = ["_test"] }
 
 [package.metadata.docs.rs]

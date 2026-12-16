@@ -1,7 +1,7 @@
 #![no_main]
 #![no_std]
 
-// TODO: this example requires an nrf52 `Mlme` implementation in zigbee-mac.
+// TODO: this example requires an nrf52 `RadioDriver` implementation in zigbee-mac.
 // Once available, wire it up similarly to examples/esp-sensor.
 
 use panic_halt as _;

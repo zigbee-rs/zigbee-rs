@@ -68,6 +68,7 @@ use zigbee_core::zdo::ZigbeeDevice;
 use zigbee_core::zdp::discovery::NodeDescRsp;
 use zigbee_mac::mlme::MacConfig;
 use zigbee_mac::mlme::Mlme;
+use zigbee_mac::radio::RadioDriver;
 use zigbee_types::ByteArray;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
@@ -160,9 +161,9 @@ impl BaseDeviceBehavior {
     /// falling back to [`Self::network_steering`] after
     /// [`ZigbeeDevice::forget_network`]; keeping the parent link alive
     /// afterwards is [`ZigbeeDevice::link_maintenance`].
-    pub async fn start_initialization_procedure<M: Mlme, D: DelayNs + Clone>(
+    pub async fn start_initialization_procedure<R: RadioDriver, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M, D>,
+        device: &ZigbeeDevice<R, D>,
         delay: &mut impl DelayNs,
     ) -> Result<Option<NlmeJoinConfirm>, NetworkError> {
         let nib = self.nib();
@@ -211,9 +212,9 @@ impl BaseDeviceBehavior {
     /// The receive loop task must be spawned before calling this: it idles
     /// until the join completes (`ZigbeeDevice::rx_loop`), then delivers the
     /// Trust Center's replies for the link key exchange.
-    pub async fn network_steering<M: Mlme, D: DelayNs + Clone>(
+    pub async fn network_steering<R: RadioDriver, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M, D>,
+        device: &ZigbeeDevice<R, D>,
         delay: &mut impl DelayNs,
         extended_pan_id: IeeeAddress,
         channels: core::ops::Range<u8>,
@@ -297,9 +298,9 @@ impl BaseDeviceBehavior {
     // TC link key exchange procedure (BDB 10.2.5): REQUEST-KEY ->
     // TRANSPORT-KEY -> VERIFY-KEY -> CONFIRM-KEY; the receive loop consumes
     // the Trust Center's replies, this only drives the timing
-    async fn tc_link_key_exchange<M: Mlme, D: DelayNs + Clone>(
+    async fn tc_link_key_exchange<R: RadioDriver, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M, D>,
+        device: &ZigbeeDevice<R, D>,
         delay: &mut impl DelayNs,
     ) -> Result<(), NetworkError> {
         // arm the stack: only now are Transport-Key/Confirm-Key honored, so
@@ -310,9 +311,9 @@ impl BaseDeviceBehavior {
         result
     }
 
-    async fn run_tc_link_key_exchange<M: Mlme, D: DelayNs + Clone>(
+    async fn run_tc_link_key_exchange<R: RadioDriver, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M, D>,
+        device: &ZigbeeDevice<R, D>,
         delay: &mut impl DelayNs,
     ) -> Result<(), NetworkError> {
         let tc_short = ShortAddress(0x0000);
@@ -442,9 +443,9 @@ impl BaseDeviceBehavior {
 
     // BDB 10.2.5 steps 3-4: read the trust center's node descriptor, retrying
     // until bdbTCLinkKeyExchangeAttemptsMax attempts are spent
-    async fn request_trust_center_node_desc<M: Mlme, D: DelayNs + Clone>(
+    async fn request_trust_center_node_desc<R: RadioDriver, D: DelayNs + Clone>(
         &self,
-        device: &ZigbeeDevice<M, D>,
+        device: &ZigbeeDevice<R, D>,
         delay: &mut impl DelayNs,
         tc_short: ShortAddress,
     ) -> Option<NodeDescRsp> {
@@ -498,6 +499,8 @@ mod tests {
     use zigbee_mac::mlme::ScanResult;
     use zigbee_mac::mlme::ScanType;
 
+    use zigbee_mac::mock::MockRadio;
+
     use super::*;
 
     #[allow(clippy::panic)]
@@ -525,41 +528,6 @@ mod tests {
         }
     }
 
-    mockall::mock! {
-        Mlme {}
-        impl Mlme for Mlme {
-            fn ieee_address(&self) -> IeeeAddress;
-            async fn configure(&self, config: MacConfig);
-            async fn scan_network(
-                &self,
-                ty: ScanType,
-                channels: core::ops::Range<u8>,
-                duration: u8,
-            ) -> Result<ScanResult, MacError>;
-            async fn associate(
-                &self,
-                channel: u8,
-                dest: Address,
-                capabilities: zigbee_mac::CapabilityInformation,
-            ) -> Result<AssociationResponse, MacError>;
-            async fn poll_data(
-                &self,
-                coord_address: Address,
-                buf: &mut [u8],
-            ) -> Result<(usize, u8), MacError>;
-            async fn receive(
-                &self,
-                buf: &mut [u8],
-            ) -> Result<(usize, u8), MacError>;
-            async fn transmit_data(
-                &self,
-                dest: Address,
-                payload: &[u8],
-            ) -> Result<(), MacError>;
-            fn random_u32(&self) -> u32;
-        }
-    }
-
     // returns immediately, so block_on never sees Pending
     #[derive(Clone)]
     struct NoopDelay;
@@ -568,12 +536,9 @@ mod tests {
         async fn delay_ns(&mut self, _ns: u32) {}
     }
 
-    fn make_device(device_type: LogicalType) -> ZigbeeDevice<MockMlme, NoopDelay> {
-        let mut mac = MockMlme::new();
-        mac.expect_ieee_address()
-            .return_const(IeeeAddress(0xa4c1_0000_0000_0001));
-        mac.expect_random_u32().return_const(0u32);
-        let nlme = Nlme::new(mac, NoopDelay);
+    fn make_device(device_type: LogicalType) -> ZigbeeDevice<MockRadio, NoopDelay> {
+        let mlme = Mlme::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
+        let nlme = Nlme::new(mlme, NoopDelay);
         let config = Config {
             device_type,
             ..Config::default()

@@ -8,6 +8,12 @@ extern crate alloc;
 pub mod esp;
 
 pub mod mlme;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
+pub mod radio;
+
+mod fair_mutex;
+mod frame;
 
 pub use ieee802154::mac::Address;
 pub use ieee802154::mac::ExtendedAddress;

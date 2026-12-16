@@ -3,6 +3,7 @@
 use byte::TryRead;
 use embedded_hal_async::delay::DelayNs;
 use zigbee_mac::mlme::Mlme;
+use zigbee_mac::radio::RadioDriver;
 
 use super::ZigbeeDevice;
 use crate::apl::descriptors::DeviceDescriptors;
@@ -19,7 +20,7 @@ use crate::zdp::binding::BindDestination;
 use crate::zdp::binding::BindReq;
 use crate::zdp::binding::BindRsp;
 
-impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
+impl<R: RadioDriver, D: DelayNs + Clone> ZigbeeDevice<R, D> {
     // answer a Bind_req or Unbind_req (2.4.3.2.2/2.4.3.2.3) with its
     // transaction sequence number; a malformed request is NOT_SUPPORTED
     pub(super) fn answer_bind_req(

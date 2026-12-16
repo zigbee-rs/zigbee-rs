@@ -2,33 +2,80 @@
 
 This crate contains the required MAC layer primitives of the IEEE 802.15.4 standard used by the Zigbee's protocol higher layers.
 
-The `Mlme` trait is the seam between the stack and the radio: everything above it
+The `RadioDriver` trait is the seam between the stack and the radio: everything above it
 is generic over the implementation, so the stack itself stays free of any chip or
 vendor dependency.
+
+It also keeps the crate free of a framework. The state machine's only platform dependency is
+`critical-section`, which every embedded framework implements; the timer comes from the
+driver's `Delay`, so nothing here forces an executor, a timekeeper or an async runtime on the
+application. The backend features pull in whatever their silicon's crates need.
 
 ## Contents
 
 | Area | Items |
 |------|-------|
-| MLME | `Mlme` — scan, associate, transmit and receive primitives driven by the NWK layer |
+| MLME | `Mlme<R>` — scan, associate, transmit and receive, driven by the NWK layer; one state machine over any radio |
+| Radio | `RadioDriver` — what a radio must do: transmit and receive PSDUs, set the filter |
 | Configuration | `MacConfig`, `ScanType`, `ScanResult`, `PanDescriptor`, `AssociationResponse` |
 | Addressing | `Address`, `ExtendedAddress`, `PanId`, `MacShortAddress`, re-exported from [`ieee802154`](https://crates.io/crates/ieee802154) |
 | Errors | `MacError` |
 
 ## Radio backends
 
+The MAC is split in two. `Mlme<R>` holds everything the standard dictates — frame layouts,
+retry counts, the order of a poll and its listen, which timeout applies where — once, for
+every radio. Below it, a `RadioDriver` does only what its silicon requires:
+transmit and receive PSDUs, and set the hardware address filter. Adding a radio does not touch
+the protocol logic, and `zigbee-core` never learns which radio it is running on.
+
 | Backend | Feature | Status |
 |---------|---------|--------|
 | ESP32-C6 | `esp32c6` | available, hardware-tested |
 | ESP32-H2 | `esp32h2` | available, hardware-tested |
 | ESP32-C5 | `esp32c5` | available, compile-tested only |
-| any other radio | — | implement `Mlme` yourself |
+| any other radio | — | implement `RadioDriver` |
+
+### Another radio
+
+A backend in this crate needs a feature, because its chip's crates are optional dependencies.
+**One in your own crate needs none** — the default build is the state machine with no radio at
+all:
+
+```toml
+[dependencies]
+zigbee-mac = "0.1"   # no backend feature
+```
+
+```rust
+use zigbee_mac::mlme::Mlme;
+use zigbee_mac::radio::{AckRequest, RadioDriver, RxMeta, TxOutcome};
+
+struct MyRadio { /* ... */ }
+
+impl RadioDriver for MyRadio {
+    type Error = MyError;   // needs `impl From<MyError> for MacError`, or map onto
+                            // `MacError::Radio("my-radio")`
+    type Delay = MyDelay;   // any `embedded_hal_async::delay::DelayNs`; the MAC
+                            // times out with yours rather than imposing a timer
+    // twelve methods: the delay, the address, a random word, five filter
+    // setters, sleep, transmit and receive
+}
+
+// `zigbee::Stack` is generic over the radio and holds the `Mlme` itself
+let mlme = Mlme::new(MyRadio::new(/* ... */));
+```
+
+The crate ships such a driver behind its `mock` feature — `MockRadio` implements
+`RadioDriver` with no backend feature enabled and drives the state machine on the host, in this
+crate's tests and in the stack's — so this path is covered by CI rather than merely
+documented.
 
 These three are the only Espressif SoCs with an 802.15.4 radio.
 They share one `esp-radio` backed backend (`zigbee_mac::esp`), and the chip feature only selects
 which chip the `esp-*` crates are built for. The features are mutually exclusive, and no backend is enabled by default.
 
-Implementing `Mlme` is the only thing a new platform needs; nothing above this crate has to change.
+Implementing `RadioDriver` is the only thing a new platform needs; nothing above this crate has to change.
 
 ## 🏛️ License
 

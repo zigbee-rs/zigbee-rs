@@ -2,6 +2,7 @@
 
 use embedded_hal_async::delay::DelayNs;
 use zigbee_mac::mlme::Mlme;
+use zigbee_mac::radio::RadioDriver;
 use zigbee_types::ShortAddress;
 
 use super::ZigbeeDevice;
@@ -14,7 +15,7 @@ use crate::zdp::Status;
 use crate::zdp::management::MgmtLeaveReq;
 use crate::zdp::management::MgmtLeaveRsp;
 
-impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
+impl<R: RadioDriver, D: DelayNs + Clone> ZigbeeDevice<R, D> {
     // build a Mgmt_Leave_rsp payload (2.4.4.4.5); returns its length and the
     // NLME-LEAVE.request to issue once the response has been sent. only a
     // request naming this device (or the NULL address) is honored — removing

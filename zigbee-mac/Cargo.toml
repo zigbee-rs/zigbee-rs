@@ -21,6 +21,9 @@ defmt-or-log = { version = "0.2.3", default-features = false }
 ieee802154 = "0.6.1"
 thiserror = { version = "2.0.6", default-features = false }
 byte = "0.2.7"
+# only for the `mock` feature, to pick the std implementation on the host
+embedded-hal-async = "1.0"
+critical-section = "1.2"
 
 esp-sync = { version = "0.4", optional = true }
 esp-alloc = { version = "0.12", optional = true }
@@ -33,27 +36,24 @@ embassy-time = { version = "0.5", optional = true }
 zigbee-macros = { version = "0.1.0", path = "../zigbee-macros" }
 zigbee-types = { version = "0.1.0", path = "../zigbee-types" }
 
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+
 [features]
 default = ["log"]
-# `defmt?/alloc` carries `Format` for the `Vec`s this feature switches to
 alloc = ["defmt?/alloc"]
-# `log` and `defmt` are mutually exclusive — `defmt-or-log` itself refuses to
-# have both of its features on at once. This one deliberately does not enable
-# `defmt-or-log/log`: with neither of its features set, its macros still follow
-# our own cfg and its `Debug2Format` falls back to plain `Debug`, which is what
-# the log path wants, and `cargo --all-features` keeps working.
+mock = ["critical-section/std"]
 log = ["dep:log"]
 defmt = ["dep:defmt", "defmt-or-log/defmt", "heapless/defmt", "zigbee-types/defmt"]
 
-# shared plumbing for the `esp-radio` backed IEEE 802.15.4 backend.
 esp = [
     "alloc",
+    "dep:embassy-sync",
+    "dep:embassy-time",
     "dep:esp-radio",
     "dep:esp-hal",
     "dep:esp-alloc",
     "dep:esp-sync",
-    "dep:embassy-sync",
-    "dep:embassy-time",
 ]
 esp32c6 = [
     "esp",
@@ -78,6 +78,5 @@ esp32h2 = [
 ]
 
 [package.metadata.docs.rs]
-# the esp backend pulls in esp-hal, which only builds for the chip's target
 features = ["esp32c6"]
 targets = ["riscv32imac-unknown-none-elf"]

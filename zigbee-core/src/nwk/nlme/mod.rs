@@ -50,6 +50,7 @@ use zigbee_mac::mlme::MacConfig;
 use zigbee_mac::mlme::MacError;
 use zigbee_mac::mlme::Mlme;
 use zigbee_mac::mlme::ScanType;
+use zigbee_mac::radio::RadioDriver;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 use zigbee_types::StorageVec;
@@ -149,8 +150,8 @@ impl From<byte::Error> for NetworkError {
 /// Provides the management service access point (NLME-SAP) that allows
 /// the next higher layer to interact with the NWK layer: network
 /// discovery, formation, joining, rejoining, data transmission, etc.
-pub struct Nlme<M, D> {
-    mac: M,
+pub struct Nlme<R: RadioDriver, D> {
+    mac: Mlme<R>,
     delay: D,
     nwk_seq: AtomicU8,
     // requested timeout enum awaiting a response (3.6.10.2); 0xff = none
@@ -197,9 +198,9 @@ pub enum KeepaliveMethod {
     None,
 }
 
-impl<M, D> Nlme<M, D>
+impl<R, D> Nlme<R, D>
 where
-    M: Mlme,
+    R: RadioDriver,
     D: DelayNs + Clone,
 {
     /// Creates a new instance owning the given MAC and a delay to time the
@@ -209,7 +210,7 @@ where
     /// `nwkIeeeAddress`, so it is valid even when resuming on a network
     /// without re-associating. The information bases must be initialized
     /// first.
-    pub fn new(mac: M, delay: D) -> Self {
+    pub fn new(mac: Mlme<R>, delay: D) -> Self {
         nib::get_ref().update_ieee_address(|value| *value = mac.ieee_address());
         let nwk_seq = AtomicU8::new(mac.random_u8());
         Self {
@@ -1941,6 +1942,11 @@ mod tests {
     use zigbee_mac::mlme::ScanResult;
     use zigbee_mac::mlme::ScanType;
 
+    use zigbee_mac::ExtendedAddress;
+    use zigbee_mac::mlme::A_MAX_FRAME_RETRIES;
+    use zigbee_mac::mock::MockRadio;
+    use zigbee_mac::radio::TxOutcome;
+
     use super::*;
     // tests share a global NIB singleton — serialize against every other
     // module that touches it, not just this one
@@ -1970,41 +1976,6 @@ mod tests {
             if let Poll::Ready(val) = f.as_mut().poll(&mut cx) {
                 return val;
             }
-        }
-    }
-
-    mockall::mock! {
-        Mlme {}
-        impl Mlme for Mlme {
-            fn ieee_address(&self) -> IeeeAddress;
-            async fn configure(&self, config: MacConfig);
-            async fn scan_network(
-                &self,
-                ty: ScanType,
-                channels: core::ops::Range<u8>,
-                duration: u8,
-            ) -> Result<ScanResult, MacError>;
-            async fn associate(
-                &self,
-                channel: u8,
-                dest: Address,
-                capabilities: zigbee_mac::CapabilityInformation,
-            ) -> Result<AssociationResponse, MacError>;
-            async fn poll_data(
-                &self,
-                coord_address: Address,
-                buf: &mut [u8],
-            ) -> Result<(usize, u8), MacError>;
-            async fn receive(
-                &self,
-                buf: &mut [u8],
-            ) -> Result<(usize, u8), MacError>;
-            async fn transmit_data(
-                &self,
-                dest: Address,
-                payload: &[u8],
-            ) -> Result<(), MacError>;
-            fn random_u32(&self) -> u32;
         }
     }
 
@@ -2038,10 +2009,10 @@ mod tests {
     }
 
     fn make_nlme(
-        mut mac: MockMlme,
+        radio: MockRadio,
     ) -> (
         std::sync::MutexGuard<'static, ()>,
-        Nlme<MockMlme, YieldDelay>,
+        Nlme<MockRadio, YieldDelay>,
     ) {
         let guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use crate::nwk::nib;
@@ -2053,10 +2024,8 @@ mod tests {
         // fields (no default) persist across tests in the global NIB,
         // so clear explicitly
         nib::get_ref().update_neighbor_table(|value| *value = StorageVec::new());
-        mac.expect_ieee_address()
-            .return_const(IeeeAddress(0xa4c1_0000_0000_0001));
-        mac.expect_random_u32().return_const(0u32);
-        (guard, Nlme::new(mac, YieldDelay))
+        let mlme = Mlme::new(radio.with_ieee_address(0xa4c1_0000_0000_0001));
+        (guard, Nlme::new(mlme, YieldDelay))
     }
 
     fn default_join_request(epid: u64) -> NlmeJoinRequest {
@@ -2072,14 +2041,14 @@ mod tests {
 
     #[test]
     fn select_parent_no_neighbors() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         let candidates = nlme.select_parent_candidates(IeeeAddress(0x1234), false);
         assert!(candidates.is_empty());
     }
 
     #[test]
     fn select_parent_filters_by_extended_pan_id() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         // neighbor on the correct network
@@ -2099,7 +2068,7 @@ mod tests {
 
     #[test]
     fn select_parent_accepts_the_wildcard_extended_pan_id() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         table
@@ -2116,7 +2085,7 @@ mod tests {
     }
     #[test]
     fn wildcard_keeps_networks_whose_update_id_differs() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         // two distinct networks, each on its own nwkUpdateId snapshot
@@ -2135,7 +2104,7 @@ mod tests {
     }
     #[test]
     fn select_parent_filters_by_link_cost() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         // good LQI => low cost => eligible
@@ -2155,7 +2124,7 @@ mod tests {
 
     #[test]
     fn select_parent_filters_by_end_device_capacity() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         let mut n = make_neighbor(0xAAAA, 0x0000, 0x1234, 200, 0);
@@ -2169,7 +2138,7 @@ mod tests {
 
     #[test]
     fn select_parent_filters_by_router_capacity() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         let mut n = make_neighbor(0xAAAA, 0x0000, 0x1234, 200, 0);
@@ -2186,7 +2155,7 @@ mod tests {
         // a router parent that accepts end devices but not routers
         // (router_capacity == false, end_device_capacity == true) must remain a
         // valid parent for an end-device join
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         let mut n = make_neighbor(0xAAAA, 0x1234, 0x1234, 200, 0);
@@ -2201,7 +2170,7 @@ mod tests {
 
     #[test]
     fn select_parent_sorts_by_depth_for_stack_profile_1() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         nlme.nib().update_stack_profile(|value| *value = 1);
 
         let mut table = StorageVec::new();
@@ -2226,7 +2195,7 @@ mod tests {
 
     #[test]
     fn select_parent_prefers_the_strongest_link() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         nlme.nib().update_stack_profile(|value| *value = 1);
 
         let mut table = StorageVec::new();
@@ -2253,7 +2222,7 @@ mod tests {
 
     #[test]
     fn select_parent_filters_not_permitting_join() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         let mut n = make_neighbor(0xAAAA, 0x0000, 0x1234, 200, 0);
@@ -2267,7 +2236,7 @@ mod tests {
 
     #[test]
     fn select_parent_filters_non_potential_parent() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         let mut n = make_neighbor(0xAAAA, 0x0000, 0x1234, 200, 0);
@@ -2281,7 +2250,7 @@ mod tests {
 
     #[test]
     fn select_parent_prefers_most_recent_update_id() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let mut table = StorageVec::new();
         let mut n1 = make_neighbor(0xAAAA, 0x0000, 0x1234, 200, 0);
@@ -2299,21 +2268,15 @@ mod tests {
 
     #[test]
     fn join_successful_association() {
-        let mut mac = MockMlme::new();
-        // capability 0x80 announces rx off when idle
-        mac.expect_configure()
-            .times(1)
-            .withf(|config| *config == MacConfig::rx_on_when_idle(false))
-            .returning(|_| ());
-        mac.expect_associate().returning(|_, _, _| {
-            Ok(AssociationResponse {
-                device_address: IeeeAddress(0),
-                association_address: ShortAddress(0x1234),
-                status: AssociationStatus::Successful,
-            })
-        });
+        let radio = MockRadio::acking();
+        radio.queue_association_response(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            ExtendedAddress(0xa4c1_0000_0000_0001),
+            0x1234,
+            AssociationStatus::Successful,
+        );
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         let mut table = StorageVec::new();
         table
@@ -2336,21 +2299,27 @@ mod tests {
 
         let table = nlme.nib().neighbor_table();
         assert_eq!(table[0].relationship, 0x00);
+
+        // capability 0x80 announces rx off when idle, which has to reach the
+        // radio rather than only the MAC
+        assert!(
+            !radio.rx_when_idle(),
+            "an rx-off-when-idle join must not leave the receiver on"
+        );
+        assert!(radio.slept(), "the radio should have been put to sleep");
     }
 
     #[test]
     fn join_wildcard_extended_pan_id_joins_the_discovered_network() {
-        let mut mac = MockMlme::new();
-        mac.expect_configure().returning(|_| ());
-        mac.expect_associate().returning(|_, _, _| {
-            Ok(AssociationResponse {
-                device_address: IeeeAddress(0),
-                association_address: ShortAddress(0x1234),
-                status: AssociationStatus::Successful,
-            })
-        });
+        let radio = MockRadio::acking();
+        radio.queue_association_response(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            ExtendedAddress(0xa4c1_0000_0000_0001),
+            0x1234,
+            AssociationStatus::Successful,
+        );
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         let mut table = StorageVec::new();
         table
@@ -2369,17 +2338,15 @@ mod tests {
 
     #[test]
     fn join_sets_nwk_update_id_from_parent() {
-        let mut mac = MockMlme::new();
-        mac.expect_configure().returning(|_| ());
-        mac.expect_associate().returning(|_, _, _| {
-            Ok(AssociationResponse {
-                device_address: IeeeAddress(0),
-                association_address: ShortAddress(0x1234),
-                status: AssociationStatus::Successful,
-            })
-        });
+        let radio = MockRadio::acking();
+        radio.queue_association_response(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            ExtendedAddress(0xa4c1_0000_0000_0001),
+            0x1234,
+            AssociationStatus::Successful,
+        );
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         let mut n = make_neighbor(0xAAAA, 0x0000, 0xDEAD, 200, 0);
         n.update_id = 7;
@@ -2394,8 +2361,8 @@ mod tests {
 
     #[test]
     fn join_fails_when_no_candidates() {
-        let mac = MockMlme::new();
-        let (_guard, nlme) = make_nlme(mac);
+        let radio = MockRadio::acking();
+        let (_guard, nlme) = make_nlme(radio.clone());
         nlme.nib()
             .update_neighbor_table(|value| *value = StorageVec::new());
         let confirm = block_on(nlme.join(default_join_request(0xDEAD)));
@@ -2404,8 +2371,8 @@ mod tests {
 
     #[test]
     fn join_fails_when_already_joined() {
-        let mac = MockMlme::new();
-        let (_guard, nlme) = make_nlme(mac);
+        let radio = MockRadio::acking();
+        let (_guard, nlme) = make_nlme(radio.clone());
         nlme.nib().update_network_address(|value| *value = 0x0001);
 
         let confirm = block_on(nlme.join(default_join_request(0xDEAD)));
@@ -2414,31 +2381,21 @@ mod tests {
 
     #[test]
     fn join_skips_capacity_rejected_parent_tries_next() {
-        let mut mac = MockMlme::new();
-        mac.expect_configure().returning(|_| ());
-        let mut seq = mockall::Sequence::new();
-        mac.expect_associate()
-            .times(1)
-            .in_sequence(&mut seq)
-            .returning(|_, _, _| {
-                Ok(AssociationResponse {
-                    device_address: IeeeAddress(0),
-                    association_address: ShortAddress(0),
-                    status: AssociationStatus::NetworkAtCapacity,
-                })
-            });
-        mac.expect_associate()
-            .times(1)
-            .in_sequence(&mut seq)
-            .returning(|_, _, _| {
-                Ok(AssociationResponse {
-                    device_address: IeeeAddress(0),
-                    association_address: ShortAddress(0x5678),
-                    status: AssociationStatus::Successful,
-                })
-            });
+        let radio = MockRadio::acking();
+        radio.queue_association_response(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            ExtendedAddress(0xa4c1_0000_0000_0001),
+            0x0000,
+            AssociationStatus::NetworkAtCapacity,
+        );
+        radio.queue_association_response(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0001)),
+            ExtendedAddress(0xa4c1_0000_0000_0001),
+            0x5678,
+            AssociationStatus::Successful,
+        );
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         let mut table = StorageVec::new();
         table
@@ -2460,16 +2417,15 @@ mod tests {
 
     #[test]
     fn join_all_candidates_rejected() {
-        let mut mac = MockMlme::new();
-        mac.expect_associate().returning(|_, _, _| {
-            Ok(AssociationResponse {
-                device_address: IeeeAddress(0),
-                association_address: ShortAddress(0),
-                status: AssociationStatus::AccessDenied,
-            })
-        });
+        let radio = MockRadio::acking();
+        radio.queue_association_response(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            ExtendedAddress(0xa4c1_0000_0000_0001),
+            0x0000,
+            AssociationStatus::AccessDenied,
+        );
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         let mut table = StorageVec::new();
         table
@@ -2484,11 +2440,11 @@ mod tests {
 
     #[test]
     fn join_mac_error_reported() {
-        let mut mac = MockMlme::new();
-        mac.expect_associate()
-            .returning(|_, _, _| Err(MacError::NoAck));
+        // nothing acknowledges the association request, so the MAC gives up
+        // with NoAck after aMaxFrameRetries (7.5.6.4)
+        let radio = MockRadio::silent();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         let mut table = StorageVec::new();
         table
@@ -2502,8 +2458,8 @@ mod tests {
 
     #[test]
     fn join_invalid_rejoin_network() {
-        let mac = MockMlme::new();
-        let (_guard, nlme) = make_nlme(mac);
+        let radio = MockRadio::acking();
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         let mut req = default_join_request(0xDEAD);
         req.rejoin_network = RejoinNetwork::Orphan;
@@ -2560,7 +2516,7 @@ mod tests {
 
     #[test]
     fn nwk_rejoin_not_joined_is_invalid() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
         assert_eq!(confirm.status, NlmeJoinStatus::InvalidRequest);
@@ -2569,18 +2525,9 @@ mod tests {
     #[test]
     fn nwk_rejoin_without_security_is_sent_unsecured() {
         // 4.6.3.3.2: a Trust Center rejoin carries no NWK security
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .withf(|_dest, payload| {
-                let (header, _) = NwkHeader::try_read(payload, ()).unwrap();
-                !header.frame_control.security_flag()
-            })
-            .returning(|_, _| Ok(()));
-        mac.expect_poll_data()
-            .returning(|_, _| Err(MacError::NoData));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let mut req = rejoin_request(0xDEAD);
@@ -2588,11 +2535,19 @@ mod tests {
 
         let confirm = block_on(nlme.join(req));
         assert_eq!(confirm.status, NlmeJoinStatus::MacError);
+        let sent = radio
+            .last_data_frame()
+            .expect("the rejoin request should have gone out");
+        let (header, _) = NwkHeader::try_read(&sent.payload, ()).unwrap();
+        assert!(
+            !header.frame_control.security_flag(),
+            "4.6.3.3.2: a Trust Center rejoin carries no NWK security"
+        );
     }
 
     #[test]
     fn nwk_rejoin_epid_mismatch_is_invalid() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.join(rejoin_request(0xBEEF)));
@@ -2601,68 +2556,56 @@ mod tests {
 
     #[test]
     fn nwk_wildcard_rejoin_names_the_remembered_network() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .withf(|dest, _| *dest == Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)))
-            .returning(|_, _| Ok(()));
-        mac.expect_poll_data().times(1).returning(|_, buf| {
-            let response = encrypted_rejoin_response(0x5678, 0x00);
-            buf[..response.len()].copy_from_slice(&response);
-            Ok((response.len(), 200u8))
-        });
-        // the assigned address has to reach the hardware filter
-        mac.expect_configure()
-            .times(1)
-            .withf(|config| config.short_address == Some(ShortAddress(0x5678)))
-            .returning(|_| ());
+        let radio = MockRadio::with_outcomes(&[TxOutcome {
+            acked: true,
+            frame_pending: true,
+        }]);
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
+
+        // the response the poll elicits; built after the NIB is seeded,
+        // because the helper encrypts with the network key from it
+        radio.queue_data_frame(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
+            &encrypted_rejoin_response(0x5678, 0x00),
+        );
 
         // a wildcard rejoin resolves to the remembered network (3.6.1.4.2)
         let confirm = block_on(nlme.join(rejoin_request(0)));
         assert_eq!(confirm.status, NlmeJoinStatus::Success);
         assert_eq!(confirm.extended_pan_id.0, 0xDEAD);
         assert_eq!(*nlme.nib().extended_panid(), 0xDEAD);
+        // the assigned address has to reach the hardware filter
+        assert_eq!(radio.short_address(), Some(0x5678));
+        let sent = radio
+            .last_data_frame()
+            .expect("the rejoin request should have gone out");
+        assert_eq!(
+            sent.destination,
+            Some(Address::Short(PanId(0xAAAA), MacShortAddress(0x0000))),
+            "the request goes to the remembered parent"
+        );
     }
 
     #[test]
     fn nwk_rejoin_success_sends_request_and_updates_address() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .withf(|dest, payload| {
-                let mut buf = [0u8; 256];
-                buf[..payload.len()].copy_from_slice(payload);
-                let Ok(NwkFrame::NwkCommand(command_frame)) =
-                    SecurityContext::get().decrypt_nwk_frame_in_place(&mut buf[..payload.len()])
-                else {
-                    return false;
-                };
-                let Command::RejoinRequest(request) = command_frame.command else {
-                    return false;
-                };
-                *dest == Address::Short(PanId(0xAAAA), MacShortAddress(0x0000))
-                    // rejoin_request() uses CapabilityInformation(0x80):
-                    // allocate address set, device_type (end device) clear
-                    && request.capability_information.device_type() == 0
-                    && request.capability_information.allocate_address() == 1
-            })
-            .returning(|_, _| Ok(()));
-        mac.expect_poll_data().times(1).returning(|_, buf| {
-            let response = encrypted_rejoin_response(0x5678, 0x00);
-            buf[..response.len()].copy_from_slice(&response);
-            Ok((response.len(), 200u8))
-        });
-        // the assigned address has to reach the hardware filter
-        mac.expect_configure()
-            .times(1)
-            .withf(|config| config.short_address == Some(ShortAddress(0x5678)))
-            .returning(|_| ());
+        let radio = MockRadio::with_outcomes(&[TxOutcome {
+            acked: true,
+            frame_pending: true,
+        }]);
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
+
+        // the response the poll elicits; built after the NIB is seeded,
+        // because the helper encrypts with the network key from it
+        radio.queue_data_frame(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
+            &encrypted_rejoin_response(0x5678, 0x00),
+        );
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
         assert_eq!(confirm.status, NlmeJoinStatus::Success);
@@ -2670,21 +2613,47 @@ mod tests {
         // the remembered parent is on the channel the device stayed on
         assert_eq!(confirm.channel, 15);
         assert_eq!(nlme.nib().network_address(), 0x5678);
+        // the assigned address has to reach the hardware filter
+        assert_eq!(radio.short_address(), Some(0x5678));
+        let sent = radio.data_frames();
+        assert_eq!(sent.len(), 1, "one rejoin request");
+        assert_eq!(
+            sent[0].destination,
+            Some(Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)))
+        );
+        let mut buf = [0u8; 256];
+        buf[..sent[0].payload.len()].copy_from_slice(&sent[0].payload);
+        let Ok(NwkFrame::NwkCommand(command_frame)) =
+            SecurityContext::get().decrypt_nwk_frame_in_place(&mut buf[..sent[0].payload.len()])
+        else {
+            panic!("expected an encrypted NWK command frame");
+        };
+        let Command::RejoinRequest(request) = command_frame.command else {
+            panic!("expected a rejoin request");
+        };
+        // rejoin_request() uses CapabilityInformation(0x80): allocate address
+        // set, device_type (end device) clear
+        assert_eq!(request.capability_information.device_type(), 0);
+        assert_eq!(request.capability_information.allocate_address(), 1);
     }
 
     #[test]
     fn rejoin_through_a_previously_adopted_candidate_moves_to_its_channel() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
-        mac.expect_poll_data().times(1).returning(|_, buf| {
-            let response = encrypted_rejoin_response(0x5678, 0x00);
-            buf[..response.len()].copy_from_slice(&response);
-            Ok((response.len(), 200u8))
-        });
-        mac.expect_configure().times(1).returning(|_| ());
+        let radio = MockRadio::with_outcomes(&[TxOutcome {
+            acked: true,
+            frame_pending: true,
+        }]);
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
+
+        // the response the poll elicits; built after the NIB is seeded,
+        // because the helper encrypts with the network key from it
+        radio.queue_data_frame(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
+            &encrypted_rejoin_response(0x5678, 0x00),
+        );
         // a failed attempt adopted this parent and tuned the radio to it
         nlme.nib()
             .update_neighbor_table(|table| table[0].logical_channel = 20);
@@ -2700,7 +2669,7 @@ mod tests {
     fn rejoin_response_from_receive_path_applies_address_and_signals() {
         // a concurrent receive loop may retrieve the response instead of the
         // rejoin procedure's own poll
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
         block_on(nlme.handle_nwk_command(
@@ -2717,16 +2686,21 @@ mod tests {
 
     #[test]
     fn nwk_rejoin_network_at_capacity() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
-        mac.expect_poll_data().times(1).returning(|_, buf| {
-            let response = encrypted_rejoin_response(0xffff, 0x01);
-            buf[..response.len()].copy_from_slice(&response);
-            Ok((response.len(), 200u8))
-        });
+        let radio = MockRadio::with_outcomes(&[TxOutcome {
+            acked: true,
+            frame_pending: true,
+        }]);
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
+
+        // the response the poll elicits; built after the NIB is seeded,
+        // because the helper encrypts with the network key from it
+        radio.queue_data_frame(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
+            &encrypted_rejoin_response(0xffff, 0x01),
+        );
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
         assert_eq!(confirm.status, NlmeJoinStatus::PanAtCapacity);
@@ -2734,12 +2708,9 @@ mod tests {
 
     #[test]
     fn nwk_rejoin_no_response_is_mac_error() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
-        mac.expect_poll_data()
-            .returning(|_, _| Err(MacError::NoData));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
@@ -2748,12 +2719,10 @@ mod tests {
 
     #[test]
     fn nwk_rejoin_transmit_failure_is_mac_error() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .returning(|_, _| Err(MacError::NoAck));
+        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        let radio = MockRadio::silent();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
@@ -2778,7 +2747,7 @@ mod tests {
 
     /// Seed the global NIB with a joined-network state: parent neighbor,
     /// addresses, and NWK security material.
-    fn seed_joined_nib(nlme: &Nlme<MockMlme, YieldDelay>) {
+    fn seed_joined_nib(nlme: &Nlme<MockRadio, YieldDelay>) {
         use zigbee_types::ByteArray;
 
         use crate::nwk::nib::NetworkSecurityMaterialDescriptor;
@@ -2809,42 +2778,9 @@ mod tests {
 
     #[test]
     fn send_end_device_timeout_request_encodes_command() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .withf(|dest, payload| {
-                assert_eq!(
-                    *dest,
-                    Address::Short(PanId(0xAAAA), MacShortAddress(0x0000))
-                );
-                // header is unencrypted; verify it directly
-                let (header, _) = NwkHeader::try_read(payload, ()).unwrap();
-                assert_eq!(header.frame_control.frame_type(), NwkFrameType::NwkCommand);
-                assert!(header.frame_control.security_flag());
-                assert!(header.frame_control.source_ieee_flag());
-                assert_eq!(header.radius, 1);
-                assert_eq!(header.destination, ShortAddress(0x0000));
-                assert_eq!(header.source, ShortAddress(0x1234));
+        let radio = MockRadio::acking();
 
-                // decrypt in place to verify the command payload
-                let mut buf = [0u8; 256];
-                buf[..payload.len()].copy_from_slice(payload);
-                let frame = SecurityContext::get()
-                    .decrypt_nwk_frame_in_place(&mut buf[..payload.len()])
-                    .unwrap();
-                let NwkFrame::NwkCommand(command_frame) = frame else {
-                    panic!("expected NWK command frame");
-                };
-                let Command::EndDeviceTimeoutRequest(request) = command_frame.command else {
-                    panic!("expected end device timeout request");
-                };
-                assert_eq!(request.requested_timeout, 0x08);
-                assert_eq!(request.end_device_configuration, 0x00);
-                true
-            })
-            .returning(|_, _| Ok(()));
-
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         block_on(nlme.send_end_device_timeout_request()).unwrap();
@@ -2852,18 +2788,48 @@ mod tests {
             nlme.pending_timeout_request.load(Ordering::Relaxed),
             nlme.nib().end_device_timeout_default()
         );
+
+        let sent = radio.data_frames();
+        assert_eq!(sent.len(), 1, "exactly one data frame");
+        assert_eq!(
+            sent[0].destination.unwrap(),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000))
+        );
+        // header is unencrypted; verify it directly
+        let (header, _) = NwkHeader::try_read(&sent[0].payload, ()).unwrap();
+        assert_eq!(header.frame_control.frame_type(), NwkFrameType::NwkCommand);
+        assert!(header.frame_control.security_flag());
+        assert!(header.frame_control.source_ieee_flag());
+        assert_eq!(header.radius, 1);
+        assert_eq!(header.destination, ShortAddress(0x0000));
+        assert_eq!(header.source, ShortAddress(0x1234));
+
+        // decrypt in place to verify the command payload
+        let mut buf = [0u8; 256];
+        buf[..sent[0].payload.len()].copy_from_slice(&sent[0].payload);
+        let frame = SecurityContext::get()
+            .decrypt_nwk_frame_in_place(&mut buf[..sent[0].payload.len()])
+            .unwrap();
+        let NwkFrame::NwkCommand(command_frame) = frame else {
+            panic!("expected NWK command frame");
+        };
+        let Command::EndDeviceTimeoutRequest(request) = command_frame.command else {
+            panic!("expected end device timeout request");
+        };
+        assert_eq!(request.requested_timeout, 0x08);
+        assert_eq!(request.end_device_configuration, 0x00);
     }
 
     #[test]
     fn send_end_device_timeout_request_not_joined() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         let result = block_on(nlme.send_end_device_timeout_request());
         assert!(matches!(result, Err(NetworkError::NotJoined)));
     }
 
     #[test]
     fn end_device_timeout_response_success_updates_nib() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         nlme.pending_timeout_request.store(0x03, Ordering::Relaxed);
 
         block_on(nlme.handle_nwk_command(
@@ -2886,7 +2852,7 @@ mod tests {
 
     #[test]
     fn end_device_timeout_response_rejected_leaves_nib_untouched() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         nlme.pending_timeout_request.store(0x03, Ordering::Relaxed);
 
         block_on(nlme.handle_nwk_command(
@@ -2907,7 +2873,7 @@ mod tests {
 
     #[test]
     fn end_device_timeout_response_unsolicited_ignored() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         block_on(nlme.handle_nwk_command(
             &dummy_header(0x0000),
@@ -2927,7 +2893,7 @@ mod tests {
 
     #[test]
     fn leave_not_joined_is_invalid() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
 
         let confirm = block_on(nlme.leave(NlmeLeaveRequest {
             device_address: None,
@@ -2939,7 +2905,7 @@ mod tests {
 
     #[test]
     fn leave_other_device_is_unknown() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.leave(NlmeLeaveRequest {
@@ -2952,33 +2918,9 @@ mod tests {
 
     #[test]
     fn leave_self_end_device_unicasts_to_parent_and_clears_nib() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .withf(|dest, payload| {
-                assert_eq!(
-                    *dest,
-                    Address::Short(PanId(0xAAAA), MacShortAddress(0x0000))
-                );
-                let mut buf = [0u8; 256];
-                buf[..payload.len()].copy_from_slice(payload);
-                let frame = SecurityContext::get()
-                    .decrypt_nwk_frame_in_place(&mut buf[..payload.len()])
-                    .unwrap();
-                let NwkFrame::NwkCommand(command_frame) = frame else {
-                    panic!("expected NWK command frame");
-                };
-                let Command::Leave(leave) = command_frame.command else {
-                    panic!("expected leave command");
-                };
-                assert!(!leave.command_options.request());
-                assert!(!leave.command_options.rejoin());
-                assert!(!leave.command_options.remove_children());
-                true
-            })
-            .returning(|_, _| Ok(()));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         // 3.6.1.10.1: an end device sends the remove children sub-field as 0
@@ -2997,16 +2939,38 @@ mod tests {
         assert!(nib.neighbor_table().is_empty());
         assert!(nib.security_material_set().is_empty());
         assert_eq!(nib.channel_in_use(), 0);
+
+        // `leave` cleared the NIB, so restore the key the frame was encrypted
+        // with before decrypting what the radio was handed
+        seed_joined_nib(&nlme);
+        let sent = radio.data_frames();
+        assert_eq!(sent.len(), 1, "exactly one data frame");
+        assert_eq!(
+            sent[0].destination.unwrap(),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000))
+        );
+        let mut buf = [0u8; 256];
+        buf[..sent[0].payload.len()].copy_from_slice(&sent[0].payload);
+        let frame = SecurityContext::get()
+            .decrypt_nwk_frame_in_place(&mut buf[..sent[0].payload.len()])
+            .unwrap();
+        let NwkFrame::NwkCommand(command_frame) = frame else {
+            panic!("expected NWK command frame");
+        };
+        let Command::Leave(leave) = command_frame.command else {
+            panic!("expected leave command");
+        };
+        assert!(!leave.command_options.request());
+        assert!(!leave.command_options.rejoin());
+        assert!(!leave.command_options.remove_children());
     }
 
     #[test]
     fn leave_self_clears_nib_even_when_transmit_fails() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .returning(|_, _| Err(MacError::NoAck));
+        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        let radio = MockRadio::silent();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.leave(NlmeLeaveRequest {
@@ -3022,7 +2986,7 @@ mod tests {
 
     #[test]
     fn leave_request_to_broadcast_address_is_dropped() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
         let header = NwkHeader {
@@ -3040,7 +3004,7 @@ mod tests {
 
     #[test]
     fn leave_notification_from_parent_raises_indication() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
         let leave = Leave {
@@ -3060,10 +3024,9 @@ mod tests {
 
     #[test]
     fn leave_self_with_rejoin_leaves_nib_untouched() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.leave(NlmeLeaveRequest {
@@ -3084,7 +3047,7 @@ mod tests {
 
     #[test]
     fn leave_notification_removes_only_the_notifying_neighbor() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
         nlme.nib().update_neighbor_table(|table| {
             let _ = table.push(make_neighbor(0xAAAA, 0x5678, 0xBEEF, 200, 1));
@@ -3108,7 +3071,7 @@ mod tests {
 
     #[test]
     fn leave_notification_from_parent_marks_device_removed() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
         let leave = Leave {
@@ -3123,10 +3086,9 @@ mod tests {
 
     #[test]
     fn leave_request_from_parent_triggers_self_removal() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let leave = Leave {
@@ -3139,7 +3101,7 @@ mod tests {
 
     #[test]
     fn leave_request_from_non_parent_is_ignored() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
         let leave = Leave {
@@ -3153,7 +3115,7 @@ mod tests {
 
     #[test]
     fn leave_request_dropped_for_coordinator() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
         nlme.nib().update_network_address(|value| *value = 0x0000);
 
@@ -3168,7 +3130,7 @@ mod tests {
 
     #[test]
     fn negotiated_poll_interval() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         let nib = nlme.nib();
 
         // not negotiated: keepalives follow nwkEndDeviceTimeoutDefault (256 min)
@@ -3191,7 +3153,7 @@ mod tests {
 
     #[test]
     fn keepalive_method_follows_parent_information() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         let nib = nlme.nib();
 
         // no negotiated timeout
@@ -3213,7 +3175,7 @@ mod tests {
 
     #[test]
     fn local_timeout_expiry_raises_parent_link_failure() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
         let nib = nlme.nib();
 
@@ -3245,10 +3207,9 @@ mod tests {
 
     #[test]
     fn keepalive_without_response_raises_parent_link_failure() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
         let nib = nlme.nib();
         nlme.negotiated_timeout.store(1, Ordering::Relaxed);
@@ -3267,12 +3228,10 @@ mod tests {
 
     #[test]
     fn poll_parent_until_data_keeps_polling_past_no_ack() {
-        let mut mac = MockMlme::new();
-        mac.expect_poll_data()
-            .times(3)
-            .returning(|_, _| Err(MacError::NoAck));
+        // no parent answers the data request, so every poll reports NoAck
+        let radio = MockRadio::silent();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let mut buf = [0u8; 128];
@@ -3285,10 +3244,9 @@ mod tests {
 
     #[test]
     fn keepalive_response_refreshes_local_timeout() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
         let nib = nlme.nib();
         // request and negotiate the 120 s timeout enumeration
@@ -3319,11 +3277,10 @@ mod tests {
 
     #[test]
     fn repeated_transmit_failures_report_parent_link_failure() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .returning(|_, _| Err(MacError::NoAck));
+        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        let radio = MockRadio::silent();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         // 3.6.3.7: a single failure does not condemn the link
@@ -3353,13 +3310,22 @@ mod tests {
 
     #[test]
     fn successful_transmission_clears_the_failure_counter() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .returning(|_, _| Err(MacError::NoAck));
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
+        // one failed NWK transmission is aMaxFrameRetries + 1 unacknowledged
+        // radio transmissions (7.5.6.4); everything after it is acknowledged
+        let mut outcomes = std::vec![
+            TxOutcome {
+                acked: false,
+                frame_pending: false,
+            };
+            usize::from(A_MAX_FRAME_RETRIES) + 1
+        ];
+        outcomes.push(TxOutcome {
+            acked: true,
+            frame_pending: true,
+        });
+        let radio = MockRadio::with_outcomes(&outcomes);
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let _ = block_on(nlme.send_data(ShortAddress(0x0000), true, &[1, 2, 3]));
@@ -3371,7 +3337,7 @@ mod tests {
 
     #[test]
     fn select_rejoin_candidates_ignores_permit_joining() {
-        let (_guard, nlme) = make_nlme(MockMlme::new());
+        let (_guard, nlme) = make_nlme(MockRadio::acking());
         let mut closed = make_neighbor(0xAAAA, 0x1234, 0xDEAD, 200, 1);
         closed.permit_joining = false;
         nlme.nib().update_neighbor_table(|table| {
@@ -3391,19 +3357,11 @@ mod tests {
 
     #[test]
     fn rejoin_scans_when_the_known_parent_is_gone() {
-        let mut mac = MockMlme::new();
+        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        let radio = MockRadio::silent();
         // the remembered parent no longer answers, so a scan follows
-        mac.expect_transmit_data()
-            .times(1)
-            .returning(|_, _| Err(MacError::NoAck));
-        mac.expect_scan_network().times(1).returning(|_, _, _| {
-            Ok(ScanResult {
-                scan_type: ScanType::Active,
-                pan_descriptor: Default::default(),
-            })
-        });
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let mut request = rejoin_request(0xDEAD);
@@ -3416,58 +3374,56 @@ mod tests {
 
     #[test]
     fn resume_tunes_to_the_persisted_channel() {
-        let mut mac = MockMlme::new();
-        mac.expect_configure()
-            .times(1)
-            .withf(|config| {
-                *config
-                    == MacConfig {
-                        rx_on_when_idle: Some(false),
-                        ..MacConfig::joined(15, PanId(0xAAAA), ShortAddress(0x1234))
-                    }
-            })
-            .returning(|_| ());
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         assert!(block_on(nlme.resume()));
+        assert_eq!(radio.channel(), 15, "the persisted channel");
+        assert_eq!(radio.pan_id(), Some(0xAAAA));
+        assert_eq!(radio.short_address(), Some(0x1234));
+        assert!(
+            !radio.rx_when_idle(),
+            "an end device does not idle with rx on"
+        );
     }
 
     #[test]
     fn resume_without_a_persisted_channel_keeps_the_radio_channel() {
-        let mut mac = MockMlme::new();
-        mac.expect_configure()
-            .times(1)
-            .withf(|config| config.channel.is_none() && config.short_address.is_some())
-            .returning(|_| ());
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
         nlme.nib().update_channel_in_use(|value| *value = 0);
 
         assert!(block_on(nlme.resume()));
+        // no channel was persisted, so the radio keeps the one it had
+        assert_eq!(radio.channel(), 0, "the radio channel must be left alone");
+        assert!(
+            radio.short_address().is_some(),
+            "the address is still applied"
+        );
     }
 
     #[test]
     fn resume_off_a_network_leaves_the_radio_alone() {
-        let mut mac = MockMlme::new();
-        mac.expect_configure().times(0);
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
 
         assert!(!block_on(nlme.resume()));
+        // off a network there is nothing to apply, so the radio is untouched
+        assert_eq!(radio.channel(), 0);
+        assert_eq!(radio.pan_id(), None);
+        assert_eq!(radio.short_address(), None);
     }
 
     #[test]
     fn adopt_parent_follows_the_candidate_channel() {
-        let mut mac = MockMlme::new();
-        mac.expect_configure()
-            .times(1)
-            .withf(|config| config.channel == Some(20))
-            .returning(|_| ());
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
         let mut candidate = make_neighbor(0xAAAA, 0x1234, 0xDEAD, 200, 1);
         candidate.logical_channel = 20;
@@ -3492,17 +3448,16 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(radio.channel(), 20, "the candidate's channel");
     }
 
     #[test]
     fn rejoin_without_scan_channels_keeps_the_remembered_parent_failure() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(1)
-            .returning(|_, _| Err(MacError::NoAck));
+        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        let radio = MockRadio::silent();
         // no scan_network expectation: a call here would panic the mock
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
@@ -3511,23 +3466,32 @@ mod tests {
 
     #[test]
     fn rejoin_without_scan_channels_retries_the_discovered_routers() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data()
-            .times(2)
-            .returning(|dest, _| match dest {
-                Address::Short(_, MacShortAddress(0x2222)) => Ok(()),
-                _ => Err(MacError::NoAck),
-            });
-        // no scan_network expectation: a call here would panic the mock
-        mac.expect_poll_data().times(1).returning(|_, buf| {
-            let response = encrypted_rejoin_response(0x5678, 0x00);
-            buf[..response.len()].copy_from_slice(&response);
-            Ok((response.len(), 200u8))
+        // one failed NWK transmission is aMaxFrameRetries + 1 unacknowledged
+        // radio transmissions (7.5.6.4); everything after it is acknowledged
+        let mut outcomes = std::vec![
+            TxOutcome {
+                acked: false,
+                frame_pending: false,
+            };
+            usize::from(A_MAX_FRAME_RETRIES) + 1
+        ];
+        outcomes.push(TxOutcome {
+            acked: true,
+            frame_pending: true,
         });
-        mac.expect_configure().times(2).returning(|_| ());
+        let radio = MockRadio::with_outcomes(&outcomes);
+        // no scan_network expectation: a call here would panic the mock
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
+
+        // the response the poll elicits; built after the NIB is seeded,
+        // because the helper encrypts with the network key from it
+        radio.queue_data_frame(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
+            &encrypted_rejoin_response(0x5678, 0x00),
+        );
         let mut router = make_neighbor(0xAAAA, 0x2222, 0xDEAD, 200, 1);
         router.logical_channel = 20;
         nlme.nib().update_neighbor_table(|table| {
@@ -3546,10 +3510,9 @@ mod tests {
 
     #[test]
     fn leave_request_from_parent_raises_indication_with_rejoin_flag() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
+        let radio = MockRadio::acking();
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let leave = Leave {
@@ -3570,19 +3533,20 @@ mod tests {
 
     #[test]
     fn rejoin_after_leave_accepts_the_requested_extended_pan_id() {
-        let mut mac = MockMlme::new();
-        mac.expect_transmit_data().times(1).returning(|_, _| Ok(()));
-        mac.expect_poll_data().returning(|_, buf| {
-            let frame = encrypted_rejoin_response(0x5678, 0x00);
-            buf[..frame.len()].copy_from_slice(&frame);
-            Ok((frame.len(), 200))
-        });
-        mac.expect_configure().times(1).returning(|_| ());
+        let radio = MockRadio::with_outcomes(&[TxOutcome {
+            acked: true,
+            frame_pending: true,
+        }]);
 
-        let (_guard, nlme) = make_nlme(mac);
+        let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
         // a leave zeroed the extended PAN id (3.6.1.10.1)
         nlme.nib().update_extended_panid(|value| *value = 0);
+        radio.queue_data_frame(
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
+            Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
+            &encrypted_rejoin_response(0x5678, 0x00),
+        );
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
 
