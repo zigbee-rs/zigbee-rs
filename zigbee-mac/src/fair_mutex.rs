@@ -11,7 +11,6 @@ use core::task::Waker;
 use critical_section::Mutex;
 use heapless::Vec;
 
-// receive loop, transmit path and poll, plus slack
 const MAX_WAITERS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +50,12 @@ impl Queue {
     }
 }
 
-// fifo handoff: a plain async mutex let the rx loop starve every transmit
 pub struct FairMutex<T> {
     queue: Mutex<RefCell<Queue>>,
     value: UnsafeCell<T>,
 }
 
-// Safety: `T` is only reachable through a `FairMutexGuard`, and the queue
-// hands out one of those at a time.
+// SAFETY: `T` is only reachable through the single `FairMutexGuard`
 unsafe impl<T: Send> Send for FairMutex<T> {}
 unsafe impl<T: Send> Sync for FairMutex<T> {}
 
@@ -171,14 +168,14 @@ impl<T> Drop for FairMutexGuard<'_, T> {
 impl<T> Deref for FairMutexGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // Safety: the guard holds the mutex's only permit.
+        // SAFETY: the guard holds the mutex's only permit
         unsafe { &*self.mutex.value.get() }
     }
 }
 
 impl<T> DerefMut for FairMutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // Safety: see `Deref`.
+        // SAFETY: see `Deref`
         unsafe { &mut *self.mutex.value.get() }
     }
 }

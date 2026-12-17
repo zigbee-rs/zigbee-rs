@@ -68,10 +68,7 @@ impl Default for RadioConfig {
 
 /// Waits for inbound frames without touching the radio.
 ///
-/// Several tasks may wait at once, e.g. the receive loop and an operation
-/// holding the radio inside [`Mlme`].
-///
-/// [`Mlme`]: crate::mlme::Mlme
+/// Several tasks may wait at once.
 pub trait RxWaiter {
     /// Resolves while the radio holds frames [`RadioDriver::try_receive`] has
     /// not yet taken.
@@ -93,7 +90,7 @@ pub trait RadioDriver {
     /// The platform delay the MAC uses for its timeouts.
     type Delay: DelayNs + Clone;
 
-    /// The receive notification, held outside the MAC's radio lock.
+    /// Waits for received frames.
     type RxWaiter: RxWaiter;
 
     /// Returns a [`Self::Delay`]; called once.
@@ -122,9 +119,8 @@ pub trait RadioDriver {
     /// Takes an already received PSDU into `buf`, truncating to fit, and
     /// returns `None` once none is left. Does not wait.
     ///
-    /// Only the radio's own report of a frame may make this touch the
-    /// hardware, because polling a radio that is receiving can cost the frame
-    /// it is in the middle of.
+    /// Must not touch the hardware unless the radio reported a frame, as that
+    /// can abort a frame being received.
     fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<RxMeta>, Self::Error>;
 
     /// Receives the next PSDU into `buf`, truncating to fit.

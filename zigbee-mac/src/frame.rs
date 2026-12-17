@@ -16,13 +16,10 @@ use crate::mlme::A_BASE_SUPER_FRAME_DURATION;
 use crate::mlme::MacError;
 use crate::mlme::PanDescriptor;
 
-// computed by the radio (7.2.1.8); builders return lengths without it
 pub(crate) const FCS_LEN: usize = 2;
 
-// aMaxPHYPacketSize (6.4.1)
 pub(crate) const MAX_PHY_PACKET_SIZE: usize = 127;
 
-// random seed: a fixed start repeats numbers after reboot, which parents drop as duplicates
 pub(crate) struct SeqNumber(u8);
 
 impl SeqNumber {
@@ -47,7 +44,6 @@ pub(crate) fn source_address(
     }
 }
 
-// whole nwk broadcast range maps onto the mac broadcast address
 pub(crate) fn is_broadcast(address: Address) -> bool {
     matches!(address, Address::Short(_, ShortAddress(a)) if a >= 0xfff8)
 }
@@ -60,12 +56,10 @@ pub(crate) fn broadcast_destination(dest: Address) -> Address {
     Address::Short(dest.pan_id(), ShortAddress(0xffff))
 }
 
-// 7.3.7; trailing two bytes are the fcs placeholder
 pub(crate) fn beacon_request(seq: u8) -> ([u8; 10], usize) {
     ([0x3, 0x8, seq, 0xff, 0xff, 0xff, 0xff, 0x7, 0x0, 0x0], 8)
 }
 
-// 7.3.4; length depends on the source addressing mode
 pub(crate) fn data_request(
     seq: u8,
     dest: Address,
@@ -93,7 +87,6 @@ pub(crate) fn data_request(
     Ok((buf, *offset))
 }
 
-// 7.3.1
 pub(crate) fn association_request(
     seq: u8,
     dest: Address,
@@ -126,7 +119,6 @@ pub(crate) fn association_request(
     Ok((buf, *offset))
 }
 
-// truncates an oversized payload, always leaving room for the fcs
 pub(crate) fn data(
     seq: u8,
     dest: Address,
@@ -171,7 +163,6 @@ pub(crate) fn copy_data_payload(
     Some((len, lqi))
 }
 
-// 7.1.5.1.2; `None` for a non-zigbee beacon
 pub(crate) fn pan_descriptor(
     header: &Header,
     beacon: &Beacon,
@@ -184,7 +175,7 @@ pub(crate) fn pan_descriptor(
     let zigbee_beacon = match payload.read_with(&mut 0, ()) {
         Ok(zb) => zb,
         Err(e) => {
-            // via `MacError`: `byte::Error` is not `defmt::Format`
+            // `byte::Error` is not `defmt::Format`, so log it as `MacError`
             defmt_or_log::warn!(
                 "[MLME-SCAN] failed to parse zigbee beacon: {}",
                 MacError::from(e)
@@ -208,7 +199,6 @@ pub(crate) fn pan_descriptor(
     })
 }
 
-// 7.5.2.1.2, 16 µs symbols of the 2.4 GHz o-qpsk phy
 pub(crate) fn scan_duration_max_us(duration: u8) -> u32 {
     16 * A_BASE_SUPER_FRAME_DURATION * (2 * (duration as u32) + 1)
 }

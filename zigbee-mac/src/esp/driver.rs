@@ -27,7 +27,6 @@ use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
 use crate::radio::TxOutcome;
 
-// raw frame buffer, phr included
 const FRAME_SIZE: usize = 129;
 
 // Outcome of a transmission, reported by the radio's tx-done / tx-failed
@@ -40,11 +39,8 @@ enum TxEvent {
 }
 
 static TX_SIGNAL: Signal<CriticalSectionRawMutex, TxEvent> = Signal::new();
-// reading the queue restarts rx and aborts a frame on the air, so it is read
-// only while frames are reported that were not yet drained
 static RX_REPORTED: AtomicU32 = AtomicU32::new(0);
 static RX_DRAINED: AtomicU32 = AtomicU32::new(0);
-// the receive loop and an operation holding the radio may wait at once
 static RX_WAKERS: Mutex<RefCell<MultiWakerRegistration<4>>> =
     Mutex::new(RefCell::new(MultiWakerRegistration::new()));
 
@@ -63,7 +59,6 @@ fn eui48_to_eui64(mac: [u8; 6]) -> u64 {
 pub struct Ieee802154Driver<'a> {
     driver: Ieee802154<'a>,
     config: Config,
-    // EUI-64 derived from the factory-burned eFuse MAC address
     ieee_address: ieee802154::mac::ExtendedAddress,
     receiving: Option<WakeLock>,
 }
@@ -131,7 +126,6 @@ impl<'a> Ieee802154Driver<'a> {
         TX_SIGNAL.signal(TxEvent::Failed);
     }
 
-    // tx-done fires only after the ack, so `last_tx_acked` is valid on `Ok`
     async fn transmit_frame(&mut self, frame: &[u8]) -> Result<(), MacError> {
         let _awake = WakeLock::new();
         TX_SIGNAL.reset();
@@ -151,7 +145,6 @@ impl<'a> Ieee802154Driver<'a> {
         self.driver.get_ack_frame().is_some()
     }
 
-    // frame pending means the recipient has data buffered for us (7.2.1.1.3)
     fn last_ack_frame_pending(&self) -> Option<bool> {
         // data[0] is the PHR length; data[1] is the low byte of the MAC frame
         // control field, whose bit 4 is the frame-pending flag
@@ -204,7 +197,7 @@ impl RadioDriver for Ieee802154Driver<'_> {
                 acked: ack == AckRequest::None || self.last_tx_acked(),
                 frame_pending: self.last_ack_frame_pending().unwrap_or(false),
             }),
-            // tx failed covers no-ack, cca busy and coex abort; all worth a retry
+            // tx failed covers no-ack, cca busy and coex abort, all worth a retry
             Err(MacError::TxFailed) if ack == AckRequest::Expected => Ok(TxOutcome {
                 acked: false,
                 frame_pending: false,
@@ -215,6 +208,7 @@ impl RadioDriver for Ieee802154Driver<'_> {
 
     fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<RxMeta>, Self::Error> {
         loop {
+            // reading the queue restarts rx, aborting a frame on the air
             let reported = RX_REPORTED.load(Ordering::Relaxed);
             if reported == RX_DRAINED.load(Ordering::Relaxed) {
                 return Ok(None);

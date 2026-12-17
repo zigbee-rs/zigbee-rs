@@ -91,9 +91,7 @@ impl MacConfig {
             rx_on_when_idle: None,
         }
     }
-}
 
-impl MacConfig {
     /// Tune the radio to a channel, leaving the addressing attributes alone.
     pub fn channel(channel: u8) -> Self {
         Self {
@@ -362,7 +360,6 @@ mod mask {
     // end_device_capacity: bit 15 (1 bit)
     pub const END_DEVICE_CAPACITY: u16 = 0x8000;
 }
-// retries of the whole handshake (7.5.3.1), on top of aMaxFrameRetries
 const ASSOCIATE_REQUEST_RETRIES: u8 = 3;
 
 const ASSOCIATE_POLL_RETRIES: u8 = 5;
@@ -373,7 +370,6 @@ struct State<R: RadioDriver> {
     radio: R,
     delay: R::Delay,
     seq: frame::SeqNumber,
-    // the configuration the MAC stands by; operations may override it briefly
     config: RadioConfig,
     applied: RadioConfig,
     ieee_address: u64,
@@ -385,9 +381,7 @@ struct State<R: RadioDriver> {
 /// from separate tasks.
 pub struct Mlme<R: RadioDriver> {
     state: FairMutex<State<R>>,
-    // outside the lock so the lock itself can time out
     delay: R::Delay,
-    // outside the lock so an idle receive waits without holding the radio
     rx: R::RxWaiter,
     ieee_address: u64,
     rng: AtomicU32,
@@ -447,6 +441,87 @@ impl<R: RadioDriver> Mlme<R> {
             self.rx.wait().await;
         }
     }
+
+    /// The device's IEEE (extended) address.
+    pub fn ieee_address(&self) -> IeeeAddress {
+        IeeeAddress(self.ieee_address)
+    }
+
+    /// MLME-SET.request of the addressing attributes (7.4.2) and the
+    /// operating channel.
+    pub async fn configure(&self, config: MacConfig) {
+        // no error to return, so wait without a timeout
+        let Ok(mut state) = self.state.lock().await else {
+            defmt_or_log::error!("[MAC] radio lock queue full, skipping configure");
+            return;
+        };
+        state.update_config(config);
+    }
+
+    /// MLME-SCAN.request (7.1.11); active scans only.
+    pub async fn scan_network(
+        &self,
+        ty: ScanType,
+        channels: Range<u8>,
+        duration: u8,
+    ) -> Result<ScanResult, MacError> {
+        self.lock()
+            .await?
+            .scan_network(ty, channels, duration)
+            .await
+    }
+
+    /// MLME-ASSOCIATE.request, returning the association response (7.1.3).
+    pub async fn associate(
+        &self,
+        channel: u8,
+        dest: Address,
+        capabilities: CapabilityInformation,
+    ) -> Result<AssociationResponse, MacError> {
+        self.lock()
+            .await?
+            .associate(channel, dest, capabilities)
+            .await
+    }
+
+    /// MLME-POLL.request, returning the received data (7.1.16.1).
+    ///
+    /// [`MacError::NoData`] if the coordinator has nothing pending,
+    /// [`MacError::NoAck`] if it is unreachable.
+    pub async fn poll_data(
+        &self,
+        coord_address: Address,
+        buf: &mut [u8],
+    ) -> Result<(usize, u8), MacError> {
+        self.lock().await?.poll_data(coord_address, buf).await
+    }
+
+    /// Waits for the next data frame addressed to this device.
+    pub async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
+        let (len, lqi) = self.receive_data(buf).await?;
+        defmt_or_log::trace!("[MLME] rx data, len={}", len);
+        Ok((len, lqi))
+    }
+
+    /// Transmits `payload` as the MSDU of a data frame.
+    pub async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
+        self.lock().await?.transmit_data(dest, payload).await
+    }
+
+    /// A non-cryptographic random `u32`.
+    pub fn random_u32(&self) -> u32 {
+        let mut x = self.rng.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng.store(x, Ordering::Relaxed);
+        x
+    }
+
+    /// A non-cryptographic random `u8`.
+    pub fn random_u8(&self) -> u8 {
+        (self.random_u32() & 0xff) as u8
+    }
 }
 
 impl<R: RadioDriver> State<R> {
@@ -462,8 +537,8 @@ impl<R: RadioDriver> State<R> {
         e.into()
     }
 
-    // every reconfiguration restarts the radio, so skip the ones that change nothing
     fn apply(&mut self, config: RadioConfig) {
+        // each reconfiguration restarts the radio
         if config != self.applied {
             self.radio.configure(&config);
             self.applied = config;
@@ -477,7 +552,6 @@ impl<R: RadioDriver> State<R> {
         }
     }
 
-    // 7.5.6.4; returns frame pending (7.5.6.3)
     async fn transmit_acked(&mut self, psdu: &[u8]) -> Result<bool, MacError> {
         for _ in 0..=A_MAX_FRAME_RETRIES {
             match self.radio.transmit(psdu, AckRequest::Expected).await {
@@ -533,8 +607,6 @@ impl<R: RadioDriver> State<R> {
         }
     }
 
-    // the indirect response to a data request is never a broadcast, so
-    // ambient broadcast traffic cannot end the wait for one
     async fn recv_indirect_data(
         &mut self,
         timeout_us: u64,
@@ -543,6 +615,7 @@ impl<R: RadioDriver> State<R> {
         let mut out = None;
         let found = self
             .recv_matching(timeout_us, |decoded, lqi| {
+                // an indirect response is never a broadcast
                 if frame::is_broadcast_destination(decoded.header.destination) {
                     return None;
                 }
@@ -553,7 +626,6 @@ impl<R: RadioDriver> State<R> {
         Ok(found.and(out))
     }
 
-    // empties the queue, keeping the first data frame addressed to this device
     fn try_recv_data(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
         let mut psdu = [0u8; frame::MAX_PHY_PACKET_SIZE];
         while let Some(meta) = self.radio.try_receive(&mut psdu).map_err(Self::radio_err)? {
@@ -826,89 +898,6 @@ impl<R: RadioDriver> State<R> {
         config.promiscuous = update.promiscuous.unwrap_or(config.promiscuous);
         config.rx_on_when_idle = update.rx_on_when_idle.unwrap_or(config.rx_on_when_idle);
         self.apply(self.config);
-    }
-}
-
-impl<R: RadioDriver> Mlme<R> {
-    /// The device's IEEE (extended) address.
-    pub fn ieee_address(&self) -> IeeeAddress {
-        IeeeAddress(self.ieee_address)
-    }
-
-    /// MLME-SET.request of the addressing attributes (7.4.2) and the
-    /// operating channel.
-    pub async fn configure(&self, config: MacConfig) {
-        // no error to return, so wait without a timeout
-        let Ok(mut state) = self.state.lock().await else {
-            defmt_or_log::error!("[MAC] radio lock queue full, skipping configure");
-            return;
-        };
-        state.update_config(config);
-    }
-
-    /// MLME-SCAN.request (7.1.11); active scans only.
-    pub async fn scan_network(
-        &self,
-        ty: ScanType,
-        channels: Range<u8>,
-        duration: u8,
-    ) -> Result<ScanResult, MacError> {
-        self.lock()
-            .await?
-            .scan_network(ty, channels, duration)
-            .await
-    }
-
-    /// MLME-ASSOCIATE.request, returning the association response (7.1.3).
-    pub async fn associate(
-        &self,
-        channel: u8,
-        dest: Address,
-        capabilities: CapabilityInformation,
-    ) -> Result<AssociationResponse, MacError> {
-        self.lock()
-            .await?
-            .associate(channel, dest, capabilities)
-            .await
-    }
-
-    /// MLME-POLL.request, returning the received data (7.1.16.1).
-    ///
-    /// [`MacError::NoData`] if the coordinator has nothing pending,
-    /// [`MacError::NoAck`] if it is unreachable.
-    pub async fn poll_data(
-        &self,
-        coord_address: Address,
-        buf: &mut [u8],
-    ) -> Result<(usize, u8), MacError> {
-        self.lock().await?.poll_data(coord_address, buf).await
-    }
-
-    /// Waits for the next data frame addressed to this device.
-    pub async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
-        let (len, lqi) = self.receive_data(buf).await?;
-        defmt_or_log::trace!("[MLME] rx data, len={}", len);
-        Ok((len, lqi))
-    }
-
-    /// Transmits `payload` as the MSDU of a data frame.
-    pub async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
-        self.lock().await?.transmit_data(dest, payload).await
-    }
-
-    /// A non-cryptographic random `u32`.
-    pub fn random_u32(&self) -> u32 {
-        let mut x = self.rng.load(Ordering::Relaxed);
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng.store(x, Ordering::Relaxed);
-        x
-    }
-
-    /// A non-cryptographic random `u8`.
-    pub fn random_u8(&self) -> u8 {
-        (self.random_u32() & 0xff) as u8
     }
 }
 
