@@ -1,12 +1,3 @@
-//! MAC frame construction and classification, independent of any radio.
-//!
-//! Everything here is a pure function of its arguments: no radio handle, no
-//! chip feature, no `alloc`. A backend builds the bytes here and hands them to
-//! its own driver, which is what lets a second backend reuse the frame formats
-//! rather than restate them.
-//!
-//! Frame layouts follow IEEE 802.15.4-2003; section references are in the
-//! individual items.
 use byte::BytesExt;
 use ieee802154::mac::Address;
 use ieee802154::mac::ExtendedAddress;
@@ -25,24 +16,13 @@ use crate::mlme::A_BASE_SUPER_FRAME_DURATION;
 use crate::mlme::MacError;
 use crate::mlme::PanDescriptor;
 
-/// The 2-byte FCS the radio computes itself (IEEE 802.15.4 7.2.1.8).
-///
-/// Every builder here returns the number of bytes it *wrote*, which excludes
-/// these. Whether a driver wants them included in the length it is handed is
-/// that driver's convention: `esp-radio` takes the frame with the placeholder
-/// and overwrites it, while a driver that computes the FCS itself takes the
-/// PSDU without it. The backend adds this where its own driver expects it, so
-/// the frame layer never has to guess.
+// computed by the radio (7.2.1.8); builders return lengths without it
 pub(crate) const FCS_LEN: usize = 2;
 
-/// `aMaxPHYPacketSize` (IEEE 802.15.4 6.4.1).
+// aMaxPHYPacketSize (6.4.1)
 pub(crate) const MAX_PHY_PACKET_SIZE: usize = 127;
 
-/// A MAC sequence number generator (IEEE 802.15.4 7.2.1.2).
-///
-/// Seeded from the radio's RNG rather than zero: a fixed start re-uses low
-/// numbers after every reboot, and a parent's duplicate filter drops those as
-/// stale.
+// random seed: a fixed start repeats numbers after reboot, which parents drop as duplicates
 pub(crate) struct SeqNumber(u8);
 
 impl SeqNumber {
@@ -56,8 +36,6 @@ impl SeqNumber {
     }
 }
 
-/// The source address to put in a frame: the assigned short address once there
-/// is one, the extended address before that (IEEE 802.15.4 7.2.1.1.8).
 pub(crate) fn source_address(
     pan_id: PanId,
     short: Option<u16>,
@@ -69,38 +47,25 @@ pub(crate) fn source_address(
     }
 }
 
-/// Whether a destination is a MAC broadcast, which is never acknowledged
-/// (IEEE 802.15.4 7.2.1.1.2). The NWK broadcast range 0xfff8-0xffff all maps
-/// onto the single MAC broadcast address.
+// whole nwk broadcast range maps onto the mac broadcast address
 pub(crate) fn is_broadcast(address: Address) -> bool {
     matches!(address, Address::Short(_, ShortAddress(a)) if a >= 0xfff8)
 }
 
-/// [`is_broadcast`] for the optional destination of a received frame.
 pub(crate) fn is_broadcast_destination(destination: Option<Address>) -> bool {
     destination.is_some_and(is_broadcast)
 }
 
-/// Collapse the NWK broadcast range onto the MAC broadcast address.
 pub(crate) fn broadcast_destination(dest: Address) -> Address {
     Address::Short(dest.pan_id(), ShortAddress(0xffff))
 }
 
-/// Beacon request command (IEEE 802.15.4 7.3.7), hand-assembled because every
-/// field is fixed but the sequence number.
-///
-/// Returns the buffer and the bytes written; the two trailing bytes are the FCS
-/// placeholder (see [`FCS_LEN`]).
+// 7.3.7; trailing two bytes are the fcs placeholder
 pub(crate) fn beacon_request(seq: u8) -> ([u8; 10], usize) {
     ([0x3, 0x8, seq, 0xff, 0xff, 0xff, 0xff, 0x7, 0x0, 0x0], 8)
 }
 
-/// Data request command (IEEE 802.15.4 7.3.4), the poll that asks a parent for
-/// indirectly-queued data.
-///
-/// Returns the buffer and the bytes written. The length is not fixed — it
-/// depends on `source`'s addressing mode — so a caller must transmit exactly
-/// the slice it needs, never the whole array.
+// 7.3.4; length depends on the source addressing mode
 pub(crate) fn data_request(
     seq: u8,
     dest: Address,
@@ -128,11 +93,7 @@ pub(crate) fn data_request(
     Ok((buf, *offset))
 }
 
-/// Association request command (IEEE 802.15.4 7.3.1).
-///
-/// Per 7.3.1.1 the caller passes the broadcast PAN as the source PAN and the
-/// extended address as the source, since no short address is assigned yet.
-/// Returns the buffer and the bytes written.
+// 7.3.1
 pub(crate) fn association_request(
     seq: u8,
     dest: Address,
@@ -165,11 +126,7 @@ pub(crate) fn association_request(
     Ok((buf, *offset))
 }
 
-/// A MAC data frame carrying `payload` as the MAC service data unit.
-///
-/// Writes into `buf` and returns the bytes written. A payload too long for the
-/// remaining space is truncated rather than rejected, matching what the frame
-/// can physically carry; the space the FCS needs is always kept free.
+// truncates an oversized payload, always leaving room for the fcs
 pub(crate) fn data(
     seq: u8,
     dest: Address,
@@ -200,10 +157,6 @@ pub(crate) fn data(
     Ok(hdr_len + payload_len)
 }
 
-/// Copy a data frame's payload out, with its link quality.
-///
-/// Returns `None` for anything that is not a data frame — commands, beacons and
-/// acknowledgements carry nothing for the layer above.
 pub(crate) fn copy_data_payload(
     content: &FrameContent,
     payload: &[u8],
@@ -218,11 +171,7 @@ pub(crate) fn copy_data_payload(
     Some((len, lqi))
 }
 
-/// Build the PAN descriptor a scan reports for a received beacon
-/// (IEEE 802.15.4 7.1.5.1.2), including the Zigbee-specific beacon payload.
-///
-/// Returns `None` if the Zigbee payload does not parse; a beacon from a
-/// non-Zigbee network on the same channel is not an error.
+// 7.1.5.1.2; `None` for a non-zigbee beacon
 pub(crate) fn pan_descriptor(
     header: &Header,
     beacon: &Beacon,
@@ -235,10 +184,7 @@ pub(crate) fn pan_descriptor(
     let zigbee_beacon = match payload.read_with(&mut 0, ()) {
         Ok(zb) => zb,
         Err(e) => {
-            // logged through `MacError`, which already carries the
-            // `Debug2Format` wrapper `byte::Error` needs to be printable under
-            // defmt. Unlike `esp`, this module is compiled for every backend,
-            // so the defmt build does reach this line.
+            // via `MacError`: `byte::Error` is not `defmt::Format`
             defmt_or_log::warn!(
                 "[MLME-SCAN] failed to parse zigbee beacon: {}",
                 MacError::from(e)
@@ -262,8 +208,7 @@ pub(crate) fn pan_descriptor(
     })
 }
 
-/// How long a scan listens on one channel (IEEE 802.15.4 7.5.2.1.2), assuming
-/// the 16 µs symbol period of the 2.4 GHz O-QPSK PHY.
+// 7.5.2.1.2, 16 µs symbols of the 2.4 GHz o-qpsk phy
 pub(crate) fn scan_duration_max_us(duration: u8) -> u32 {
     16 * A_BASE_SUPER_FRAME_DURATION * (2 * (duration as u32) + 1)
 }
@@ -330,9 +275,7 @@ mod tests {
 
     #[test]
     fn builders_report_written_bytes_and_leave_the_fcs_to_the_driver() {
-        // the returned length must cover the bytes actually written and no
-        // more: esp-radio is handed `written + FCS_LEN` and nrf-802154 just
-        // `written`, so an off-by-two here puts padding on the air
+        // an off-by-two here puts padding on the air
         let dest = Address::Short(PAN, ShortAddress(0x0000));
         let source = Address::Short(PAN, ShortAddress(0x1234));
         let (buf, written) = data_request(7, dest, source).unwrap();

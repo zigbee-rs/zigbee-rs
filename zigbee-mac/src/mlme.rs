@@ -1,10 +1,4 @@
-//! The MLME: the MAC management entity, over any [`RadioDriver`].
-//!
-//! Everything in IEEE 802.15.4 that does not depend on the radio: the MAC
-//! attributes and constants of clause 7, and the state machine that drives
-//! them — how a scan sequences its beacon requests, how an association retries
-//! and falls back to polling, when a poll gives up, how a transmission counts
-//! retransmissions. One copy, whatever the chip.
+//! The MAC sublayer management entity (MLME), independent of the radio.
 use core::ops::Range;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
@@ -173,11 +167,9 @@ pub enum MacError {
     ),
     #[error("frame too long for the radio")]
     FrameTooLong,
-    /// A driver error with no typed variant of its own: an out-of-tree backend
-    /// names itself in the message, which the MAC only ever reports.
+    /// An error from a radio driver without a typed variant.
     #[error("radio driver error: {0}")]
     Radio(&'static str),
-    // the radio lock belongs to the MLME state machine, not to a backend
     #[error("timed out waiting for the radio (held by another MAC operation)")]
     RadioLockTimeout,
     #[error("radio lock wait queue full (too many concurrent MAC operations)")]
@@ -195,12 +187,7 @@ pub type PanDescriptorList = alloc::vec::Vec<PanDescriptor>;
 #[cfg(not(feature = "alloc"))]
 pub type PanDescriptorList = heapless::Vec<PanDescriptor, MAX_PAN_DESCRIPTOR_SIZE>;
 
-/// Appends a descriptor, reporting whether it fit.
-///
-/// The two list types disagree about `push`: the heapless one refuses when
-/// full, the `alloc` one grows. Bounding both at `MAX_PAN_DESCRIPTOR_SIZE`
-/// keeps a scan in a dense environment from growing without limit and makes
-/// every backend behave alike.
+// bounds the alloc list too, which would otherwise grow without limit
 pub(crate) fn push_pan_descriptor(list: &mut PanDescriptorList, descriptor: PanDescriptor) -> bool {
     if list.len() >= MAX_PAN_DESCRIPTOR_SIZE {
         return false;
@@ -376,56 +363,44 @@ mod mask {
     // end_device_capacity: bit 15 (1 bit)
     pub const END_DEVICE_CAPACITY: u16 = 0x8000;
 }
-/// Retries of the whole handshake (7.5.3.1), as distinct from
-/// `aMaxFrameRetries`: a parent that acknowledges the request and then fails
-/// to answer has nothing buffered, so the request itself must go again.
+// retries of the whole handshake (7.5.3.1), on top of aMaxFrameRetries
 const ASSOCIATE_REQUEST_RETRIES: u8 = 3;
 
-/// Data requests sent per association attempt before giving up on it.
 const ASSOCIATE_POLL_RETRIES: u8 = 5;
 
-/// How long to wait for the radio before reporting [`MacError::RadioLockTimeout`].
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
-/// How long [`Mlme::receive`] holds the radio before releasing and looping, so
-/// an idle receive task cannot starve a transmit. Safe because `receive` is
-/// cancellation-safe; costs up to this much transmit latency.
+// bounds how long an idle receive can hold off a transmit
 const RECEIVE_SLICE_MS: u64 = 50;
 
-/// The radio plus the MAC state that goes with it, behind one lock.
 struct State<R: RadioDriver> {
     radio: R,
-    /// A clone of the MAC's, so a timeout can be raced inside the lock too.
     delay: R::Delay,
     seq: frame::SeqNumber,
-    /// The assigned `macShortAddress`, remembered because the filter it was
-    /// written to cannot be read back.
+    // the radio filter cannot be read back
     short_address: Option<u16>,
     ieee_address: u64,
 }
 
-/// The MAC sublayer management entity, over any [`RadioDriver`].
+/// The MAC sublayer management entity over a [`RadioDriver`].
 ///
-/// The radio sits behind a fair async mutex, so the trait's `&self` methods can
-/// run concurrently from a receive task and a transmit path. The address and
-/// RNG state stay outside the lock, because their accessors must not block.
+/// All methods take `&self`, so receive and transmit can run concurrently
+/// from separate tasks.
 pub struct Mlme<R: RadioDriver> {
     state: FairMutex<State<R>>,
-    /// Outside the lock: a timeout has to run while another task holds the
-    /// radio, which is exactly when the lock times out.
+    // outside the lock so the lock itself can time out
     delay: R::Delay,
     ieee_address: u64,
     rng: AtomicU32,
 }
 
 impl<R: RadioDriver> Mlme<R> {
-    /// Takes ownership of an initialised radio, reading its EUI-64 and a
-    /// seed for [`Mlme::random_u32`] once.
+    /// Creates the MLME over an initialised radio.
     pub fn new(mut radio: R) -> Self {
         let ieee_address = radio.ieee_address();
         let delay = radio.delay();
         let seed = radio.random_u32();
-        // a zero seed would leave xorshift stuck at zero forever
+        // xorshift is stuck at zero
         let seed = if seed == 0 { 0x9e37_79b9 } else { seed };
 
         Self {
@@ -442,7 +417,6 @@ impl<R: RadioDriver> Mlme<R> {
         }
     }
 
-    /// A timeout that keeps running while another task holds the radio.
     async fn wait_ms(&self, ms: u64) {
         let mut delay = self.delay.clone();
         delay.delay_ms(u32::try_from(ms).unwrap_or(u32::MAX)).await;
@@ -466,14 +440,13 @@ impl<R: RadioDriver> Mlme<R> {
                     return Ok(received);
                 }
             }
-            // yield, so a waiter queued behind us actually gets the lock
+            // let queued waiters take the lock
             self.wait_ms(1).await;
         }
     }
 }
 
 impl<R: RadioDriver> State<R> {
-    /// The address this device puts in a frame it sends.
     fn source_address(&self, pan_id: PanId) -> Address {
         frame::source_address(
             pan_id,
@@ -486,8 +459,7 @@ impl<R: RadioDriver> State<R> {
         e.into()
     }
 
-    /// Retransmits up to `aMaxFrameRetries` times (7.5.6.4), returning the
-    /// acknowledgement's frame-pending bit (7.5.6.3).
+    // 7.5.6.4; returns frame pending (7.5.6.3)
     async fn transmit_acked(&mut self, psdu: &[u8]) -> Result<bool, MacError> {
         for _ in 0..=A_MAX_FRAME_RETRIES {
             let outcome = self
@@ -503,8 +475,6 @@ impl<R: RadioDriver> State<R> {
         Err(MacError::NoAck)
     }
 
-    /// Transmit without expecting an acknowledgement, for broadcasts
-    /// (IEEE 802.15.4 7.2.1.1.2).
     async fn transmit_unacked(&mut self, psdu: &[u8]) -> Result<(), MacError> {
         self.radio
             .transmit(psdu, AckRequest::None)
@@ -513,16 +483,12 @@ impl<R: RadioDriver> State<R> {
             .map_err(Self::radio_err)
     }
 
-    /// Wait up to `timeout_us` for a frame `f` accepts, dropping anything else.
-    ///
-    /// Returns `Ok(None)` on timeout.
     async fn recv_matching<T>(
         &mut self,
         timeout_us: u64,
         mut f: impl FnMut(&Frame<'_>, u8) -> Option<T>,
     ) -> Result<Option<T>, MacError> {
         let mut psdu = [0u8; frame::MAX_PHY_PACKET_SIZE];
-        // cloned before the radio is borrowed, so the two borrows stay disjoint
         let mut timer = self.delay.clone();
         let timeout = timer.delay_us(u32::try_from(timeout_us).unwrap_or(u32::MAX));
         let radio = &mut self.radio;
@@ -532,8 +498,6 @@ impl<R: RadioDriver> State<R> {
                     .receive(&mut psdu)
                     .await
                     .map_err(|e: R::Error| e.into())?;
-                // a frame the filter let through but that will not parse is not
-                // the frame being waited for; keep waiting rather than failing
                 let Ok(decoded) = psdu[..meta.len].read_with::<Frame<'_>>(&mut 0, FooterMode::None)
                 else {
                     defmt_or_log::debug!("[MAC] undecodable frame, len={}", meta.len);
@@ -550,8 +514,7 @@ impl<R: RadioDriver> State<R> {
         }
     }
 
-    /// `unicast_only` skips broadcasts, so ambient traffic cannot shadow an
-    /// indirect (poll) response, which is never one.
+    // an indirect response is never a broadcast, so `unicast_only` skips ambient traffic
     async fn recv_data_frame(
         &mut self,
         timeout_us: u64,
@@ -588,8 +551,6 @@ impl<R: RadioDriver> State<R> {
         self.radio.set_channel(channel);
         self.radio.set_promiscuous(false);
 
-        // the driver computes or overwrites the FCS, so it gets only what was
-        // written; the beacon request is a broadcast, so nothing acknowledges it
         let (request, written) = frame::beacon_request(self.seq.next());
         if let Err(e) = self.transmit_unacked(&request[..written]).await {
             defmt_or_log::error!("[MLME-SCAN] error transmitting beacon request: {}", e);
@@ -672,25 +633,19 @@ impl<R: RadioDriver> State<R> {
         dest: Address,
         capabilities: CapabilityInformation,
     ) -> Result<AssociationResponse, MacError> {
-        // filter on this device's addresses so the association response, an
-        // indirect transmission addressed to the extended address, is
-        // acknowledged (7.5.6.4)
+        // filter so the indirect association response is acked (7.5.6.4)
         self.radio.set_channel(channel);
         self.radio.set_pan_id(Some(dest.pan_id().0));
         self.radio.set_short_address(None);
         self.radio.set_promiscuous(false);
-        // receiver on for the whole handshake, whatever macRxOnWhenIdle says
         self.radio.set_rx_when_idle(true);
         self.short_address = None;
 
-        // 7.3.1.1: the source PAN is the broadcast PAN and the source is the
-        // extended address, no short address being assigned yet
+        // 7.3.1.1
         let source = Address::Extended(PanId::broadcast(), ExtendedAddress(self.ieee_address));
         let timeout_us = u64::from(A_RESPONSE_WAIT_TIME) * 16;
 
-        // an unacknowledged request leaves the parent with nothing to buffer,
-        // so each round sends it again. Within a round, listen first in case
-        // the parent answers directly, then poll for indirect delivery
+        // listen for a direct answer first, then poll for indirect delivery
         let mut response = None;
         'association: for _ in 0..ASSOCIATE_REQUEST_RETRIES {
             let (request, written) =
@@ -731,7 +686,6 @@ impl<R: RadioDriver> State<R> {
             response.association_address.0
         );
 
-        // program the assigned short address so the filter accepts unicasts
         let short = response.association_address.0;
         self.radio.set_short_address(Some(short));
         self.short_address = Some(short);
@@ -766,7 +720,7 @@ impl<R: RadioDriver> State<R> {
         let (poll, written) = frame::data_request(self.seq.next(), coord_address, source)?;
 
         if !self.transmit_acked(&poll[..written]).await? {
-            // frame-pending clear in the acknowledgement means no data (7.5.6.3)
+            // 7.5.6.3
             defmt_or_log::trace!("[MLME-POLL] no data");
             return Err(MacError::NoData);
         }
@@ -826,34 +780,20 @@ impl<R: RadioDriver> State<R> {
                 self.radio.sleep();
             }
         }
-        // auto_ack_rx / auto_ack_tx are not passed down: a radio always
-        // acknowledges what asks for it, and `AckRequest` already says per
-        // frame whether to wait
+        // auto_ack_* not passed down: radios always ack, `AckRequest` covers waiting
     }
 }
 
-/// The MLME service, as the layers above consume it.
-///
-/// Every method takes `&self`: the radio is a single shared resource behind
-/// this type's own mutex, so the stack holds the MAC by shared reference and
-/// drives receive and transmit concurrently from separate tasks.
 impl<R: RadioDriver> Mlme<R> {
-    /// The device's IEEE (extended) address, as the radio reported it.
+    /// The device's IEEE (extended) address.
     pub fn ieee_address(&self) -> IeeeAddress {
         IeeeAddress(self.ieee_address)
     }
 
     /// MLME-SET.request of the addressing attributes (7.4.2) and the
     /// operating channel.
-    ///
-    /// Applies what the network layer knows about this device, so the hardware
-    /// filter accepts frames addressed to it. [`Self::associate`] already does
-    /// this for an association; the NWK layer calls it when the values come
-    /// from elsewhere — a rejoin response, a parent on another channel, or an
-    /// information base restored after a reset (3.6.8).
     pub async fn configure(&self, config: MacConfig) {
-        // this returns `()`, so `Self::lock`'s error has nowhere to go: it
-        // waits without a timeout and skips the call if the queue is full
+        // no error to return, so wait without a timeout
         let Ok(mut state) = self.state.lock().await else {
             defmt_or_log::error!("[MAC] radio lock queue full, skipping configure");
             return;
@@ -861,8 +801,7 @@ impl<R: RadioDriver> Mlme<R> {
         state.configure(config);
     }
 
-    /// MLME-SCAN.request (7.1.11). Active scans only; any other
-    /// [`ScanType`] is [`MacError::InvalidScanParams`].
+    /// MLME-SCAN.request (7.1.11); active scans only.
     pub async fn scan_network(
         &self,
         ty: ScanType,
@@ -875,9 +814,7 @@ impl<R: RadioDriver> Mlme<R> {
             .await
     }
 
-    /// MLME-ASSOCIATE.request and the response it waits for (7.1.3, 7.5.3.1),
-    /// retrying the handshake and falling back to polling for an indirect
-    /// delivery.
+    /// MLME-ASSOCIATE.request, returning the association response (7.1.3).
     pub async fn associate(
         &self,
         channel: u8,
@@ -890,12 +827,10 @@ impl<R: RadioDriver> Mlme<R> {
             .await
     }
 
-    /// MLME-POLL.request plus the data reception it elicits (7.1.16.1).
+    /// MLME-POLL.request, returning the received data (7.1.16.1).
     ///
-    /// `Err(MacError::NoData)` when the acknowledgement has frame-pending
-    /// clear or nothing arrives in time; `Err(MacError::NoAck)` when the data
-    /// request itself went unacknowledged — the coordinator is unreachable
-    /// rather than merely idle.
+    /// [`MacError::NoData`] if the coordinator has nothing pending,
+    /// [`MacError::NoAck`] if it is unreachable.
     pub async fn poll_data(
         &self,
         coord_address: Address,
@@ -904,24 +839,19 @@ impl<R: RadioDriver> Mlme<R> {
         self.lock().await?.poll_data(coord_address, buf).await
     }
 
-    /// Wait for the next inbound data frame addressed to this device.
-    ///
-    /// Unlike [`Self::poll_data`] this sends nothing: it is the steady-state
-    /// receive loop after joining, and relies on `macRxOnWhenIdle`.
+    /// Waits for the next data frame addressed to this device.
     pub async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
         let (len, lqi) = self.receive_data(buf).await?;
         defmt_or_log::trace!("[MLME] rx data, len={}", len);
         Ok((len, lqi))
     }
 
-    /// Transmit a data frame carrying `payload` as its MAC service data unit,
-    /// retransmitting a unicast per `aMaxFrameRetries` (7.5.6.4).
+    /// Transmits `payload` as the MSDU of a data frame.
     pub async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
         self.lock().await?.transmit_data(dest, payload).await
     }
 
-    /// A non-cryptographic 32-bit value: xorshift32 seeded once from the
-    /// radio, because this takes `&self` and must not block on the mutex.
+    /// A non-cryptographic random `u32`.
     pub fn random_u32(&self) -> u32 {
         let mut x = self.rng.load(Ordering::Relaxed);
         x ^= x << 13;
@@ -931,7 +861,7 @@ impl<R: RadioDriver> Mlme<R> {
         x
     }
 
-    /// A non-cryptographic byte, from [`Self::random_u32`].
+    /// A non-cryptographic random `u8`.
     pub fn random_u8(&self) -> u8 {
         (self.random_u32() & 0xff) as u8
     }
@@ -959,8 +889,6 @@ mod tests {
     const PAN: PanId = PanId(0x1234);
     const COORD: Address = Address::Short(PAN, MacShortAddress(0x0000));
 
-    /// Spin-polls to completion: the `embassy-time` std driver wakes timers
-    /// from its own thread, so the tests need no async runtime.
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         let mut future = pin!(future);
         let mut cx = Context::from_waker(Waker::noop());
@@ -974,8 +902,7 @@ mod tests {
 
     #[test]
     fn a_broadcast_does_not_wait_for_an_acknowledgement() {
-        // 7.2.1.1.2: nothing acknowledges a broadcast, and waiting for one
-        // would burn aMaxFrameRetries retransmissions of a frame that arrived
+        // 7.2.1.1.2
         let radio = MockRadio::acking();
         let mlme = Mlme::new(radio.clone());
         let dest = Address::Short(PAN, MacShortAddress(0xffff));
@@ -1001,7 +928,7 @@ mod tests {
 
     #[test]
     fn an_unacknowledged_unicast_is_retransmitted_to_the_frame_retry_limit() {
-        // 7.5.6.4: aMaxFrameRetries retransmissions *after* the first attempt
+        // 7.5.6.4
         let radio = MockRadio::silent();
         let mlme = Mlme::new(radio.clone());
         let error = block_on(mlme.transmit_data(COORD, &[1, 2, 3])).unwrap_err();
@@ -1016,8 +943,7 @@ mod tests {
 
     #[test]
     fn a_poll_gives_up_without_listening_when_frame_pending_is_clear() {
-        // 7.5.6.3: frame-pending clear means the parent holds nothing, so the
-        // MAC must not then sit through aMaxFrameResponseTime for nothing
+        // 7.5.6.3
         let radio = MockRadio::acking();
         let mlme = Mlme::new(radio.clone());
         let mut buf = [0u8; 64];
@@ -1033,9 +959,7 @@ mod tests {
 
     #[test]
     fn an_association_resends_the_request_when_it_goes_unacknowledged() {
-        // 7.5.3.1: an unacknowledged request leaves the parent with nothing
-        // buffered, so polling for a response would be pointless — the request
-        // itself has to go again
+        // 7.5.3.1
         let radio = MockRadio::silent();
         let mlme = Mlme::new(radio.clone());
         let capabilities = CapabilityInformation {
@@ -1069,10 +993,6 @@ mod tests {
 
     #[test]
     fn a_broadcast_does_not_shadow_an_indirect_response() {
-        // the parent releases what it holds to a data request (7.5.6.3), but
-        // the channel carries broadcasts throughout: taking the first frame to
-        // arrive hands the layer above a neighbour's link status instead of the
-        // response, which looks exactly like a parent that answered nothing
         let radio = MockRadio::with_outcomes(&[TxOutcome {
             acked: true,
             frame_pending: true,
@@ -1094,8 +1014,6 @@ mod tests {
 
     #[test]
     fn a_poll_passes_over_a_command_frame() {
-        // only a data frame carries a payload for the layer above; an
-        // association response or a beacon landing mid-poll is not one
         let radio = MockRadio::with_outcomes(&[TxOutcome {
             acked: true,
             frame_pending: true,
@@ -1121,8 +1039,7 @@ mod tests {
 
     #[test]
     fn configure_programs_the_filter_and_sleeps_a_receiver_left_idle() {
-        // 7.4.2: a wrong filter is invisible in software and total on air —
-        // the device simply stops hearing anything addressed to it
+        // 7.4.2
         let radio = MockRadio::acking();
         let mlme = Mlme::new(radio.clone());
 
@@ -1141,9 +1058,6 @@ mod tests {
 
     #[test]
     fn a_timed_out_poll_does_not_consume_a_frame_that_arrives_later() {
-        // the MAC races `receive` against a timeout and drops the future when
-        // the timeout wins, so a frame must not go down with it — the
-        // cancellation-safety contract every `RadioDriver` owes the MAC
         let radio = MockRadio::with_outcomes(&[TxOutcome {
             acked: true,
             frame_pending: true,
@@ -1188,9 +1102,6 @@ mod tests {
 
     #[test]
     fn a_scan_keeps_at_most_one_descriptor_per_channel() {
-        // the list is bounded either way, but only `heapless` says so in the
-        // type: with `alloc` a coordinator answering on every channel of a
-        // repeated scan would otherwise grow it without end
         let mut found = PanDescriptorList::new();
         for i in 0..MAX_PAN_DESCRIPTOR_SIZE {
             assert!(

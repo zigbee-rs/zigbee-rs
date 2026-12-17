@@ -2300,8 +2300,7 @@ mod tests {
         let table = nlme.nib().neighbor_table();
         assert_eq!(table[0].relationship, 0x00);
 
-        // capability 0x80 announces rx off when idle, which has to reach the
-        // radio rather than only the MAC
+        // capability 0x80 is rx off when idle
         assert!(
             !radio.rx_when_idle(),
             "an rx-off-when-idle join must not leave the receiver on"
@@ -2440,8 +2439,7 @@ mod tests {
 
     #[test]
     fn join_mac_error_reported() {
-        // nothing acknowledges the association request, so the MAC gives up
-        // with NoAck after aMaxFrameRetries (7.5.6.4)
+        // 7.5.6.4
         let radio = MockRadio::silent();
 
         let (_guard, nlme) = make_nlme(radio.clone());
@@ -2564,8 +2562,7 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
-        // the response the poll elicits; built after the NIB is seeded,
-        // because the helper encrypts with the network key from it
+        // built after seeding the nib, which holds the network key
         radio.queue_data_frame(
             Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
             Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
@@ -2599,8 +2596,7 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
-        // the response the poll elicits; built after the NIB is seeded,
-        // because the helper encrypts with the network key from it
+        // built after seeding the nib, which holds the network key
         radio.queue_data_frame(
             Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
             Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
@@ -2631,8 +2627,7 @@ mod tests {
         let Command::RejoinRequest(request) = command_frame.command else {
             panic!("expected a rejoin request");
         };
-        // rejoin_request() uses CapabilityInformation(0x80): allocate address
-        // set, device_type (end device) clear
+        // allocate address set, device type clear
         assert_eq!(request.capability_information.device_type(), 0);
         assert_eq!(request.capability_information.allocate_address(), 1);
     }
@@ -2647,8 +2642,7 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
-        // the response the poll elicits; built after the NIB is seeded,
-        // because the helper encrypts with the network key from it
+        // built after seeding the nib, which holds the network key
         radio.queue_data_frame(
             Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
             Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
@@ -2694,8 +2688,7 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
-        // the response the poll elicits; built after the NIB is seeded,
-        // because the helper encrypts with the network key from it
+        // built after seeding the nib, which holds the network key
         radio.queue_data_frame(
             Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
             Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),
@@ -2719,7 +2712,7 @@ mod tests {
 
     #[test]
     fn nwk_rejoin_transmit_failure_is_mac_error() {
-        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        // 7.5.6.4
         let radio = MockRadio::silent();
 
         let (_guard, nlme) = make_nlme(radio.clone());
@@ -2940,8 +2933,7 @@ mod tests {
         assert!(nib.security_material_set().is_empty());
         assert_eq!(nib.channel_in_use(), 0);
 
-        // `leave` cleared the NIB, so restore the key the frame was encrypted
-        // with before decrypting what the radio was handed
+        // `leave` cleared the nib key
         seed_joined_nib(&nlme);
         let sent = radio.data_frames();
         assert_eq!(sent.len(), 1, "exactly one data frame");
@@ -2967,7 +2959,7 @@ mod tests {
 
     #[test]
     fn leave_self_clears_nib_even_when_transmit_fails() {
-        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        // 7.5.6.4
         let radio = MockRadio::silent();
 
         let (_guard, nlme) = make_nlme(radio.clone());
@@ -3228,7 +3220,6 @@ mod tests {
 
     #[test]
     fn poll_parent_until_data_keeps_polling_past_no_ack() {
-        // no parent answers the data request, so every poll reports NoAck
         let radio = MockRadio::silent();
 
         let (_guard, nlme) = make_nlme(radio.clone());
@@ -3277,7 +3268,7 @@ mod tests {
 
     #[test]
     fn repeated_transmit_failures_report_parent_link_failure() {
-        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        // 7.5.6.4
         let radio = MockRadio::silent();
 
         let (_guard, nlme) = make_nlme(radio.clone());
@@ -3310,8 +3301,7 @@ mod tests {
 
     #[test]
     fn successful_transmission_clears_the_failure_counter() {
-        // one failed NWK transmission is aMaxFrameRetries + 1 unacknowledged
-        // radio transmissions (7.5.6.4); everything after it is acknowledged
+        // one failed nwk transmission is aMaxFrameRetries + 1 attempts (7.5.6.4)
         let mut outcomes = std::vec![
             TxOutcome {
                 acked: false,
@@ -3357,7 +3347,7 @@ mod tests {
 
     #[test]
     fn rejoin_scans_when_the_known_parent_is_gone() {
-        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        // 7.5.6.4
         let radio = MockRadio::silent();
         // the remembered parent no longer answers, so a scan follows
 
@@ -3398,7 +3388,6 @@ mod tests {
         nlme.nib().update_channel_in_use(|value| *value = 0);
 
         assert!(block_on(nlme.resume()));
-        // no channel was persisted, so the radio keeps the one it had
         assert_eq!(radio.channel(), 0, "the radio channel must be left alone");
         assert!(
             radio.short_address().is_some(),
@@ -3413,7 +3402,6 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
 
         assert!(!block_on(nlme.resume()));
-        // off a network there is nothing to apply, so the radio is untouched
         assert_eq!(radio.channel(), 0);
         assert_eq!(radio.pan_id(), None);
         assert_eq!(radio.short_address(), None);
@@ -3453,7 +3441,7 @@ mod tests {
 
     #[test]
     fn rejoin_without_scan_channels_keeps_the_remembered_parent_failure() {
-        // nothing acknowledges the frame, so the MAC reports NoAck (7.5.6.4)
+        // 7.5.6.4
         let radio = MockRadio::silent();
         // no scan_network expectation: a call here would panic the mock
 
@@ -3466,8 +3454,7 @@ mod tests {
 
     #[test]
     fn rejoin_without_scan_channels_retries_the_discovered_routers() {
-        // one failed NWK transmission is aMaxFrameRetries + 1 unacknowledged
-        // radio transmissions (7.5.6.4); everything after it is acknowledged
+        // one failed nwk transmission is aMaxFrameRetries + 1 attempts (7.5.6.4)
         let mut outcomes = std::vec![
             TxOutcome {
                 acked: false,
@@ -3485,8 +3472,7 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
-        // the response the poll elicits; built after the NIB is seeded,
-        // because the helper encrypts with the network key from it
+        // built after seeding the nib, which holds the network key
         radio.queue_data_frame(
             Address::Short(PanId(0xAAAA), MacShortAddress(0x0000)),
             Address::Short(PanId(0xAAAA), MacShortAddress(0x1234)),

@@ -1,11 +1,4 @@
 //! A [`RadioDriver`] for tests, with no radio under it.
-//!
-//! [`Mlme::new`](crate::mlme::Mlme::new) takes the radio by value, so this is a
-//! cheap handle over shared state: clone one before handing it to the MAC and
-//! the clone still queues frames into it and reads back what was sent.
-//!
-//! It doubles as the worked example of an out-of-tree driver — it implements
-//! the trait with no backend feature, reaching for nothing but the public API.
 extern crate std;
 
 use std::sync::Arc;
@@ -39,10 +32,10 @@ use crate::radio::RadioDriver;
 use crate::radio::RxMeta;
 use crate::radio::TxOutcome;
 
-/// The EUI-64 [`MockRadio`] reports, so tests can assert on addressing.
+/// The default EUI-64 [`MockRadio`] reports.
 pub const MOCK_IEEE_ADDRESS: u64 = 0x0011_2233_4455_6677;
 
-/// One transmission the MAC handed down, decoded.
+/// A decoded data frame the MAC transmitted.
 #[derive(Debug, Clone)]
 pub struct SentFrame {
     pub destination: Option<Address>,
@@ -66,15 +59,15 @@ struct State {
     seq: u8,
 }
 
-/// A radio that records what the MAC asked of it and replays what the test
-/// told it to answer. Clones share one state.
+/// A radio recording transmissions and replaying queued frames; clones share
+/// state.
 #[derive(Clone, Default)]
 pub struct MockRadio {
     state: Arc<Mutex<State>>,
 }
 
 impl MockRadio {
-    /// Every transmission is acknowledged, with frame-pending clear.
+    /// Acknowledges every transmission, frame pending clear.
     pub fn acking() -> Self {
         Self::with_outcomes(&[TxOutcome {
             acked: true,
@@ -82,7 +75,7 @@ impl MockRadio {
         }])
     }
 
-    /// Nothing is ever acknowledged, so the MAC exhausts `aMaxFrameRetries`.
+    /// Acknowledges nothing.
     pub fn silent() -> Self {
         Self::with_outcomes(&[TxOutcome {
             acked: false,
@@ -90,15 +83,15 @@ impl MockRadio {
         }])
     }
 
-    /// Replayed one per transmission; the last repeats once exhausted.
+    /// Replays one outcome per transmission, repeating the last.
     pub fn with_outcomes(outcomes: &[TxOutcome]) -> Self {
         let this = Self::default();
         this.state.lock().unwrap().outcomes = outcomes.to_vec();
         this
     }
 
-    /// Report `address` as the device's EUI-64. Must be set before
-    /// [`Mlme::new`](crate::mlme::Mlme::new), which reads it once.
+    /// Reports `address` as the EUI-64; set before
+    /// [`Mlme::new`](crate::mlme::Mlme::new).
     pub fn with_ieee_address(self, address: u64) -> Self {
         self.with_state(|s| s.ieee_address = Some(address));
         self
@@ -108,12 +101,12 @@ impl MockRadio {
         f(&mut self.state.lock().unwrap())
     }
 
-    /// Hand the MAC a PSDU verbatim, FCS excluded.
+    /// Queues a PSDU for reception, FCS excluded.
     pub fn queue_psdu(&self, psdu: Vec<u8>) {
         self.with_state(|s| s.rx.push(psdu));
     }
 
-    /// Hand the MAC a data frame carrying `payload`, as a parent would.
+    /// Queues a data frame carrying `payload` for reception.
     pub fn queue_data_frame(&self, from: Address, to: Address, payload: &[u8]) {
         let mut buf = [0u8; frame::MAX_PHY_PACKET_SIZE];
         let seq = self.with_state(|s| {
@@ -125,7 +118,7 @@ impl MockRadio {
         self.queue_psdu(buf[..written].to_vec());
     }
 
-    /// Hand the MAC an association response, as a parent would (7.3.2).
+    /// Queues an association response for reception (7.3.2).
     pub fn queue_association_response(
         &self,
         from: Address,
@@ -160,13 +153,12 @@ impl MockRadio {
         self.queue_psdu(buf[..*offset].to_vec());
     }
 
-    /// Every transmission, oldest first, as raw PSDUs.
+    /// All transmitted PSDUs, oldest first.
     pub fn transmissions(&self) -> Vec<(Vec<u8>, AckRequest)> {
         self.with_state(|s| s.tx.clone())
     }
 
-    /// The data frames the MAC sent, decoded. Command frames and beacons are
-    /// skipped, so a test can assert on what a layer above actually sent.
+    /// All transmitted data frames, decoded.
     pub fn data_frames(&self) -> Vec<SentFrame> {
         self.transmissions()
             .iter()
@@ -182,7 +174,7 @@ impl MockRadio {
             .collect()
     }
 
-    /// The most recent data frame, for the common single-send assertion.
+    /// The most recently transmitted data frame.
     pub fn last_data_frame(&self) -> Option<SentFrame> {
         self.data_frames().pop()
     }
@@ -212,15 +204,13 @@ impl MockRadio {
         self.with_state(|s| s.rx_when_idle)
     }
 
-    /// Whether the MAC ever put the radio to sleep.
+    /// Whether the radio was put to sleep.
     pub fn slept(&self) -> bool {
         self.with_state(|s| s.slept)
     }
 }
 
-/// Host timing for the mock, so a test needs no timer crate and no async
-/// runtime: the future wakes itself until the deadline passes, which the
-/// spin-polling `block_on` the tests use drives to completion.
+/// A busy-waking host delay that needs no async runtime.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MockDelay;
 
@@ -291,11 +281,8 @@ impl RadioDriver for MockRadio {
     }
 
     async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error> {
-        // the guard must go before awaiting: a clone queueing a frame would
-        // otherwise block on a lock this future holds across the await
         let queued = self.with_state(|s| (!s.rx.is_empty()).then(|| s.rx.remove(0)));
         let Some(psdu) = queued else {
-            // nothing will ever arrive: let whatever timeout the MAC set win
             core::future::pending::<()>().await;
             unreachable!("pending never completes")
         };

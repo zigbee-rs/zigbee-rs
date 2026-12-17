@@ -76,7 +76,7 @@ pub use zigbee_core::storage::NoStorage;
 pub use zigbee_core::zdo;
 /// Zigbee Device Profile (ZDP) frames.
 pub use zigbee_core::zdp;
-/// The MAC sub-layer a [`Stack`] is built on: `Mlme` over a `RadioDriver`.
+/// The MAC sub-layer a [`Stack`] is built on.
 pub use zigbee_mac as mac;
 /// Types shared across the layers: [`types::ShortAddress`],
 /// [`types::IeeeAddress`], [`types::StorageVec`].

@@ -1,15 +1,3 @@
-//! An async mutex that hands the lock to waiters in FIFO order.
-//!
-//! The usual async mutex wakes whichever waiter it likes, which can starve a
-//! low-frequency waiter indefinitely under contention from a much more
-//! frequent one — confirmed on real hardware with the MAC's shared radio
-//! mutex, where the receive loop locked out every transmit.
-//!
-//! It is built on `critical-section` and nothing else, so the MAC imposes no
-//! executor, timer or sync framework on the application: every embedded
-//! framework provides a `critical-section` implementation, and a host test
-//! binary gets one from that crate's `std` feature.
-
 use core::cell::RefCell;
 use core::cell::UnsafeCell;
 use core::future::Future;
@@ -23,19 +11,15 @@ use core::task::Waker;
 use critical_section::Mutex;
 use heapless::Vec;
 
-/// How many tasks may queue for one lock. The MAC needs three — a receive
-/// loop, a transmit path and a poll — so the fourth is slack.
+// receive loop, transmit path and poll, plus slack
 const MAX_WAITERS: usize = 4;
 
-/// More than [`MAX_WAITERS`] tasks contended for the lock, so this one never
-/// joined the queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct WaitQueueFull;
 
 struct Waiter {
     id: u32,
-    /// Taken when woken; the task re-registers on its next poll.
     waker: Option<Waker>,
 }
 
@@ -54,7 +38,6 @@ impl Queue {
         }
     }
 
-    /// Wake whoever is next in line, if the lock is free for them to take.
     fn wake_front(&mut self) {
         if self.locked {
             // the holder's guard wakes the front when it releases
@@ -68,6 +51,7 @@ impl Queue {
     }
 }
 
+// fifo handoff: a plain async mutex let the rx loop starve every transmit
 pub struct FairMutex<T> {
     queue: Mutex<RefCell<Queue>>,
     value: UnsafeCell<T>,
@@ -86,8 +70,6 @@ impl<T> FairMutex<T> {
         }
     }
 
-    /// Cancel-safe: dropping the returned future removes this task from the
-    /// queue. Errors with [`WaitQueueFull`] past [`MAX_WAITERS`] queued.
     pub fn lock(&self) -> Lock<'_, T> {
         Lock {
             mutex: self,
@@ -97,11 +79,9 @@ impl<T> FairMutex<T> {
     }
 }
 
-/// The future [`FairMutex::lock`] returns.
 #[must_use = "a lock is only taken once the future is awaited"]
 pub struct Lock<'a, T> {
     mutex: &'a FairMutex<T>,
-    /// Our place in the queue, once we have one.
     id: Option<u32>,
     acquired: bool,
 }
@@ -115,8 +95,7 @@ impl<'a, T> Future for Lock<'a, T> {
             let mut queue = this.mutex.queue.borrow_ref_mut(cs);
 
             let Some(id) = this.id else {
-                // first poll: take the lock only if nobody is ahead of us,
-                // because barging past the queue is what fairness forbids
+                // no barging past queued waiters
                 if !queue.locked && queue.waiters.is_empty() {
                     queue.locked = true;
                     this.acquired = true;
@@ -166,7 +145,7 @@ impl<T> Drop for Lock<'_, T> {
             if let Some(index) = queue.waiters.iter().position(|w| w.id == id) {
                 queue.waiters.remove(index);
                 if index == 0 {
-                    // we were next in line, so nobody else has been told to run
+                    // nobody else was woken
                     queue.wake_front();
                 }
             }
@@ -214,8 +193,6 @@ mod tests {
 
     use super::*;
 
-    /// Polls a pinned future once, without running it to completion, so a test
-    /// can interleave contending waiters deterministically.
     macro_rules! poll {
         ($future:expr) => {
             $future
@@ -224,7 +201,6 @@ mod tests {
         };
     }
 
-    /// Takes the lock of an uncontended mutex, or panics.
     macro_rules! hold {
         ($mutex:expr) => {
             match poll!(pin!($mutex.lock())) {
@@ -236,8 +212,6 @@ mod tests {
 
     #[test]
     fn the_lock_goes_to_waiters_in_arrival_order() {
-        // the whole reason this type exists: a frequent waiter must not be
-        // able to take the lock ahead of one that queued before it
         let mutex: FairMutex<u8> = FairMutex::new(0);
         let held = hold!(mutex);
 
@@ -247,7 +221,6 @@ mod tests {
         assert!(poll!(third).is_pending(), "the lock is held");
 
         drop(held);
-        // the third waiter polls first, and must still not get in front
         assert!(poll!(third).is_pending(), "third queued behind second");
         let Poll::Ready(Ok(guard)) = poll!(second) else {
             panic!("second queued first, so it is served first")
@@ -266,7 +239,6 @@ mod tests {
         assert!(poll!(queued).is_pending());
         drop(held);
 
-        // a task arriving now sees a free lock, but someone is already waiting
         let mut newcomer = pin!(mutex.lock());
         assert!(
             poll!(newcomer).is_pending(),
@@ -277,8 +249,6 @@ mod tests {
 
     #[test]
     fn a_cancelled_waiter_leaves_the_queue_without_blocking_it() {
-        // a timed-out `lock()` drops its future mid-queue; if that left the
-        // entry behind, the lock would never be handed on again
         let mutex = FairMutex::new(0u8);
         let held = hold!(mutex);
 

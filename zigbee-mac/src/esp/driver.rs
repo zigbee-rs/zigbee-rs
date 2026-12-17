@@ -16,7 +16,7 @@ use crate::radio::RadioDriver;
 use crate::radio::RxMeta;
 use crate::radio::TxOutcome;
 
-/// Size of `esp-radio`'s raw frame buffer, PHR included.
+// raw frame buffer, phr included
 const FRAME_SIZE: usize = 129;
 
 // Outcome of a transmission, reported by the radio's tx-done / tx-failed
@@ -141,9 +141,7 @@ impl<'a> Ieee802154Driver<'a> {
         TX_SIGNAL.signal(TxEvent::Failed);
     }
 
-    /// For an acknowledgment-requested frame tx-done fires only once the ACK is
-    /// received, so [`Self::last_tx_acked`] is valid on `Ok`. Returns
-    /// [`MacError::TxFailed`] on no-ACK, CCA-busy or a coex abort.
+    // tx-done fires only after the ack, so `last_tx_acked` is valid on `Ok`
     async fn transmit_frame(&mut self, frame: &[u8]) -> Result<(), MacError> {
         let _awake = WakeLock::new();
         TX_SIGNAL.reset();
@@ -200,8 +198,6 @@ impl<'a> Ieee802154Driver<'a> {
 
 impl RadioDriver for Ieee802154Driver<'_> {
     type Error = MacError;
-    // esp-hal's executor registers the embassy-time driver, so the MAC's
-    // timeouts ride on the same timer the rest of the firmware uses
     type Delay = embassy_time::Delay;
 
     fn delay(&self) -> Self::Delay {
@@ -213,7 +209,6 @@ impl RadioDriver for Ieee802154Driver<'_> {
     }
 
     fn random_u32(&mut self) -> u32 {
-        // the entropy source needs no peripheral of its own
         Rng::new().random()
     }
 
@@ -241,14 +236,8 @@ impl RadioDriver for Ieee802154Driver<'_> {
         self.idle();
     }
 
-    /// `esp-radio` overwrites an FCS placeholder, so two bytes are left after
-    /// the PSDU.
-    ///
-    /// Its tx-failed interrupt cannot separate no-ack from CCA-busy or a coex
-    /// abort. Where an acknowledgement was expected that becomes
-    /// `acked: false` and the MAC retries, which suits all three; where none
-    /// was, there is nothing to retry, so it stays an error.
     async fn transmit(&mut self, psdu: &[u8], ack: AckRequest) -> Result<TxOutcome, Self::Error> {
+        // esp-radio overwrites an fcs placeholder
         let end = psdu.len() + FCS_LEN;
         if end > FRAME_SIZE {
             return Err(MacError::FrameTooLong);
@@ -261,6 +250,7 @@ impl RadioDriver for Ieee802154Driver<'_> {
                 acked: ack == AckRequest::None || self.last_tx_acked(),
                 frame_pending: self.last_ack_frame_pending().unwrap_or(false),
             }),
+            // tx failed covers no-ack, cca busy and coex abort; all worth a retry
             Err(MacError::TxFailed) if ack == AckRequest::Expected => Ok(TxOutcome {
                 acked: false,
                 frame_pending: false,
@@ -269,14 +259,12 @@ impl RadioDriver for Ieee802154Driver<'_> {
         }
     }
 
-    /// Cancellation-safe: the queue is drained after the signal is reset, so a
-    /// frame arriving in between wakes the next call instead of being lost.
     async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error> {
         loop {
+            // reset before draining so a frame arriving in between is not lost
             self.reset_rx_signal();
             if let Some(raw) = self.driver.raw_received() {
-                // data[0] is the PHR; the hardware writes RSSI over the
-                // first footer byte instead of a CRC, as esp-radio reads it
+                // data[0] is the phr; rssi replaces the first fcs byte
                 let phr = usize::from(raw.data[0]);
                 if phr < FCS_LEN || phr >= raw.data.len() {
                     defmt_or_log::debug!("[MAC] discarding frame with PHR {}", phr);
