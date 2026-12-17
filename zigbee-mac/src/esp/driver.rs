@@ -176,17 +176,14 @@ impl<'a> Ieee802154Driver<'a> {
             .and_then(|ack| ack.data.get(1).map(|fcf| fcf & 0x10 != 0))
     }
 
-    /// Clear the RX-available signal. Call this *before* draining the queue so
-    /// a frame that arrives after the drain still leaves the signal set and
-    /// wakes the next wait (avoids a lost-wakeup race).
+    /// Clear the RX-available signal. The signal is level-held, so a caller
+    /// drains the queue first and resets only once it comes up empty.
     pub fn reset_rx_signal(&self) {
         RX_SIGNAL.reset();
     }
 
     /// Wait until the hardware signals a frame is available in the RX queue.
-    /// Does not reset the signal — the caller resets via
-    /// [`Self::reset_rx_signal`] before draining, so a signal raised
-    /// between the drain and this wait is not lost.
+    /// Does not reset the signal, so a frame already queued returns at once.
     pub async fn wait_rx_available(&self) {
         RX_SIGNAL.wait().await;
     }
@@ -263,7 +260,7 @@ impl RadioDriver for Ieee802154Driver<'_> {
 
     async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error> {
         loop {
-            // reset before draining so a frame arriving in between is not lost
+            // draining restarts rx and would abort a frame still on the air
             self.wait_rx_available().await;
             if let Some(raw) = self.driver.raw_received() {
                 // data[0] is the phr; rssi replaces the first fcs byte
