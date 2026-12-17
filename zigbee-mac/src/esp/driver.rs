@@ -264,7 +264,7 @@ impl RadioDriver for Ieee802154Driver<'_> {
     async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error> {
         loop {
             // reset before draining so a frame arriving in between is not lost
-            self.reset_rx_signal();
+            self.wait_rx_available().await;
             if let Some(raw) = self.driver.raw_received() {
                 // data[0] is the phr; rssi replaces the first fcs byte
                 let phr = usize::from(raw.data[0]);
@@ -281,7 +281,7 @@ impl RadioDriver for Ieee802154Driver<'_> {
                     lqi: rssi_to_lqi(rssi),
                 });
             }
-            self.wait_rx_available().await;
+            self.reset_rx_signal();
         }
     }
 }

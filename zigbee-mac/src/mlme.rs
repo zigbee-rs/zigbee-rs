@@ -379,6 +379,7 @@ struct State<R: RadioDriver> {
     seq: frame::SeqNumber,
     // the radio filter cannot be read back
     short_address: Option<u16>,
+    rx_on_when_idle: bool,
     ieee_address: u64,
 }
 
@@ -409,6 +410,7 @@ impl<R: RadioDriver> Mlme<R> {
                 delay: delay.clone(),
                 seq: frame::SeqNumber::new(seed as u8),
                 short_address: None,
+                rx_on_when_idle: false,
                 ieee_address,
             }),
             delay,
@@ -459,18 +461,29 @@ impl<R: RadioDriver> State<R> {
         e.into()
     }
 
+    // put `macRxOnWhenIdle` back after an operation that forced the receiver
+    // on: a battery device that keeps listening never sleeps again
+    fn restore_rx_when_idle(&mut self) {
+        self.radio.set_rx_when_idle(self.rx_on_when_idle);
+        if !self.rx_on_when_idle {
+            self.radio.sleep();
+        }
+    }
+
     // 7.5.6.4; returns frame pending (7.5.6.3)
     async fn transmit_acked(&mut self, psdu: &[u8]) -> Result<bool, MacError> {
         for _ in 0..=A_MAX_FRAME_RETRIES {
-            let outcome = self
-                .radio
-                .transmit(psdu, AckRequest::Expected)
-                .await
-                .map_err(Self::radio_err)?;
-            if outcome.acked {
-                return Ok(outcome.frame_pending);
+            match self.radio.transmit(psdu, AckRequest::Expected).await {
+                Ok(outcome) if outcome.acked => return Ok(outcome.frame_pending),
+                Ok(_) => defmt_or_log::debug!("[MLME] frame not acked, retrying"),
+                // a lost tx-done interrupt: retry rather than wedge the caller
+                Err(e) => match Self::radio_err(e) {
+                    MacError::TxTimeout => {
+                        defmt_or_log::warn!("[MLME] tx-done timeout, retrying");
+                    }
+                    other => return Err(other),
+                },
             }
-            defmt_or_log::debug!("[MLME] frame not acked, retrying");
         }
         Err(MacError::NoAck)
     }
@@ -554,7 +567,6 @@ impl<R: RadioDriver> State<R> {
         let (request, written) = frame::beacon_request(self.seq.next());
         if let Err(e) = self.transmit_unacked(&request[..written]).await {
             defmt_or_log::error!("[MLME-SCAN] error transmitting beacon request: {}", e);
-            return Ok(());
         }
 
         let window_us = u64::from(frame::scan_duration_max_us(duration));
@@ -620,6 +632,8 @@ impl<R: RadioDriver> State<R> {
             }
         }
 
+        self.restore_rx_when_idle();
+
         defmt_or_log::debug!("[MLME-SCAN] success, {} descriptors", found.len());
         Ok(ScanResult {
             scan_type,
@@ -641,6 +655,16 @@ impl<R: RadioDriver> State<R> {
         self.radio.set_rx_when_idle(true);
         self.short_address = None;
 
+        let result = self.associate_listening(dest, capabilities).await;
+        self.restore_rx_when_idle();
+        result
+    }
+
+    async fn associate_listening(
+        &mut self,
+        dest: Address,
+        capabilities: CapabilityInformation,
+    ) -> Result<AssociationResponse, MacError> {
         // 7.3.1.1
         let source = Address::Extended(PanId::broadcast(), ExtendedAddress(self.ieee_address));
         let timeout_us = u64::from(A_RESPONSE_WAIT_TIME) * 16;
@@ -716,6 +740,17 @@ impl<R: RadioDriver> State<R> {
         coord_address: Address,
         buf: &mut [u8],
     ) -> Result<(usize, u8), MacError> {
+        self.radio.set_rx_when_idle(true);
+        let result = self.poll_listening(coord_address, buf).await;
+        self.restore_rx_when_idle();
+        result
+    }
+
+    async fn poll_listening(
+        &mut self,
+        coord_address: Address,
+        buf: &mut [u8],
+    ) -> Result<(usize, u8), MacError> {
         let source = self.source_address(coord_address.pan_id());
         let (poll, written) = frame::data_request(self.seq.next(), coord_address, source)?;
 
@@ -775,6 +810,7 @@ impl<R: RadioDriver> State<R> {
             self.radio.set_promiscuous(promiscuous);
         }
         if let Some(on) = config.rx_on_when_idle {
+            self.rx_on_when_idle = on;
             self.radio.set_rx_when_idle(on);
             if !on {
                 self.radio.sleep();
