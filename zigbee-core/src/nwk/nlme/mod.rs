@@ -1945,6 +1945,7 @@ mod tests {
     use zigbee_mac::ExtendedAddress;
     use zigbee_mac::mlme::A_MAX_FRAME_RETRIES;
     use zigbee_mac::mock::MockRadio;
+    use zigbee_mac::radio::RadioConfig;
     use zigbee_mac::radio::TxOutcome;
 
     use super::*;
@@ -2302,10 +2303,9 @@ mod tests {
 
         // capability 0x80 is rx off when idle
         assert!(
-            !radio.rx_when_idle(),
+            !radio.config().rx_on_when_idle,
             "an rx-off-when-idle join must not leave the receiver on"
         );
-        assert!(radio.slept(), "the radio should have been put to sleep");
     }
 
     #[test]
@@ -2575,7 +2575,7 @@ mod tests {
         assert_eq!(confirm.extended_pan_id.0, 0xDEAD);
         assert_eq!(*nlme.nib().extended_panid(), 0xDEAD);
         // the assigned address has to reach the hardware filter
-        assert_eq!(radio.short_address(), Some(0x5678));
+        assert_eq!(radio.config().short_address, Some(0x5678));
         let sent = radio
             .last_data_frame()
             .expect("the rejoin request should have gone out");
@@ -2610,7 +2610,7 @@ mod tests {
         assert_eq!(confirm.channel, 15);
         assert_eq!(nlme.nib().network_address(), 0x5678);
         // the assigned address has to reach the hardware filter
-        assert_eq!(radio.short_address(), Some(0x5678));
+        assert_eq!(radio.config().short_address, Some(0x5678));
         let sent = radio.data_frames();
         assert_eq!(sent.len(), 1, "one rejoin request");
         assert_eq!(
@@ -3370,11 +3370,11 @@ mod tests {
         seed_joined_nib(&nlme);
 
         assert!(block_on(nlme.resume()));
-        assert_eq!(radio.channel(), 15, "the persisted channel");
-        assert_eq!(radio.pan_id(), Some(0xAAAA));
-        assert_eq!(radio.short_address(), Some(0x1234));
+        assert_eq!(radio.config().channel, 15, "the persisted channel");
+        assert_eq!(radio.config().pan_id, Some(0xAAAA));
+        assert_eq!(radio.config().short_address, Some(0x1234));
         assert!(
-            !radio.rx_when_idle(),
+            !radio.config().rx_on_when_idle,
             "an end device does not idle with rx on"
         );
     }
@@ -3388,9 +3388,13 @@ mod tests {
         nlme.nib().update_channel_in_use(|value| *value = 0);
 
         assert!(block_on(nlme.resume()));
-        assert_eq!(radio.channel(), 0, "the radio channel must be left alone");
+        assert_eq!(
+            radio.config().channel,
+            RadioConfig::default().channel,
+            "the radio channel must be left alone"
+        );
         assert!(
-            radio.short_address().is_some(),
+            radio.config().short_address.is_some(),
             "the address is still applied"
         );
     }
@@ -3402,9 +3406,7 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
 
         assert!(!block_on(nlme.resume()));
-        assert_eq!(radio.channel(), 0);
-        assert_eq!(radio.pan_id(), None);
-        assert_eq!(radio.short_address(), None);
+        assert_eq!(radio.config(), RadioConfig::default());
     }
 
     #[test]
@@ -3436,7 +3438,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(radio.channel(), 20, "the candidate's channel");
+        assert_eq!(radio.config().channel, 20, "the candidate's channel");
     }
 
     #[test]

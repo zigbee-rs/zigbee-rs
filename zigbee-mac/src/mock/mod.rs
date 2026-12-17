@@ -30,6 +30,7 @@ use ieee802154::mac::security::SecurityContext;
 use crate::frame;
 use crate::mlme::MacError;
 use crate::radio::AckRequest;
+use crate::radio::RadioConfig;
 use crate::radio::RadioDriver;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
@@ -52,13 +53,8 @@ struct State {
     rx: Vec<Vec<u8>>,
     tx: Vec<(Vec<u8>, AckRequest)>,
     outcomes: Vec<TxOutcome>,
-    channel: u8,
-    pan_id: Option<u16>,
-    short_address: Option<u16>,
+    configs: Vec<RadioConfig>,
     ieee_address: Option<u64>,
-    promiscuous: bool,
-    rx_when_idle: bool,
-    slept: bool,
     seq: u8,
 }
 
@@ -182,34 +178,14 @@ impl MockRadio {
         self.data_frames().pop()
     }
 
-    /// `phyCurrentChannel`, as last set.
-    pub fn channel(&self) -> u8 {
-        self.with_state(|s| s.channel)
+    /// The configuration last applied, or the default if none was.
+    pub fn config(&self) -> RadioConfig {
+        self.with_state(|s| s.configs.last().copied().unwrap_or_default())
     }
 
-    /// `macPANId`, as last set.
-    pub fn pan_id(&self) -> Option<u16> {
-        self.with_state(|s| s.pan_id)
-    }
-
-    /// `macShortAddress`, as last set.
-    pub fn short_address(&self) -> Option<u16> {
-        self.with_state(|s| s.short_address)
-    }
-
-    /// `macPromiscuousMode`, as last set.
-    pub fn is_promiscuous(&self) -> bool {
-        self.with_state(|s| s.promiscuous)
-    }
-
-    /// `macRxOnWhenIdle`, as last set.
-    pub fn rx_when_idle(&self) -> bool {
-        self.with_state(|s| s.rx_when_idle)
-    }
-
-    /// Whether the radio was put to sleep.
-    pub fn slept(&self) -> bool {
-        self.with_state(|s| s.slept)
+    /// Every configuration applied, oldest first.
+    pub fn configs(&self) -> Vec<RadioConfig> {
+        self.with_state(|s| s.configs.clone())
     }
 }
 
@@ -253,28 +229,8 @@ impl RadioDriver for MockRadio {
         0x1234_5678
     }
 
-    fn set_channel(&mut self, channel: u8) {
-        self.with_state(|s| s.channel = channel);
-    }
-
-    fn set_pan_id(&mut self, pan_id: Option<u16>) {
-        self.with_state(|s| s.pan_id = pan_id);
-    }
-
-    fn set_short_address(&mut self, address: Option<u16>) {
-        self.with_state(|s| s.short_address = address);
-    }
-
-    fn set_promiscuous(&mut self, on: bool) {
-        self.with_state(|s| s.promiscuous = on);
-    }
-
-    fn set_rx_when_idle(&mut self, on: bool) {
-        self.with_state(|s| s.rx_when_idle = on);
-    }
-
-    fn sleep(&mut self) {
-        self.with_state(|s| s.slept = true);
+    fn configure(&mut self, config: &RadioConfig) {
+        self.with_state(|s| s.configs.push(*config));
     }
 
     async fn transmit(&mut self, psdu: &[u8], ack: AckRequest) -> Result<TxOutcome, Self::Error> {

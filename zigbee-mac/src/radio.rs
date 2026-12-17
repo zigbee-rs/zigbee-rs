@@ -37,6 +37,35 @@ pub struct RxMeta {
     pub lqi: u8,
 }
 
+/// The radio's complete configuration, applied as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RadioConfig {
+    /// `phyCurrentChannel` (6.1.2).
+    pub channel: u8,
+    /// `macPANId` (7.4.2); `None` accepts any PAN.
+    pub pan_id: Option<u16>,
+    /// `macShortAddress` (7.4.2); `None` while unassigned.
+    pub short_address: Option<u16>,
+    /// `macPromiscuousMode` (7.4.2).
+    pub promiscuous: bool,
+    /// `macRxOnWhenIdle` (7.4.2); `false` lets the radio sleep between
+    /// transmissions.
+    pub rx_on_when_idle: bool,
+}
+
+impl Default for RadioConfig {
+    fn default() -> Self {
+        Self {
+            channel: 11,
+            pan_id: None,
+            short_address: None,
+            promiscuous: false,
+            rx_on_when_idle: false,
+        }
+    }
+}
+
 /// Waits for inbound frames without touching the radio.
 ///
 /// [`Mlme`] keeps one of these outside its radio lock, so a receive that is
@@ -78,23 +107,11 @@ pub trait RadioDriver {
     /// A non-cryptographic seed for the MAC; must differ between boots.
     fn random_u32(&mut self) -> u32;
 
-    /// `phyCurrentChannel` (9.3).
-    fn set_channel(&mut self, channel: u8);
-
-    /// `macPANId` (7.4.2) for the address filter; `None` clears it.
-    fn set_pan_id(&mut self, pan_id: Option<u16>);
-
-    /// `macShortAddress` (7.4.2); `None` while unassigned.
-    fn set_short_address(&mut self, address: Option<u16>);
-
-    /// `macPromiscuousMode` (7.4.2).
-    fn set_promiscuous(&mut self, on: bool);
-
-    /// `macRxOnWhenIdle` (7.4.2).
-    fn set_rx_when_idle(&mut self, on: bool);
-
-    /// Puts the radio to sleep.
-    fn sleep(&mut self);
+    /// Applies `config` in full, putting the radio to sleep when it is not
+    /// to receive while idle.
+    ///
+    /// The radio must acknowledge received frames that request it.
+    fn configure(&mut self, config: &RadioConfig);
 
     /// Transmits one PSDU with CSMA-CA, without retransmitting.
     ///

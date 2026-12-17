@@ -26,6 +26,7 @@ use crate::fair_mutex::FairMutex;
 use crate::fair_mutex::FairMutexGuard;
 use crate::frame;
 use crate::radio::AckRequest;
+use crate::radio::RadioConfig;
 use crate::radio::RadioDriver;
 use crate::radio::RxWaiter;
 
@@ -75,26 +76,20 @@ pub struct MacConfig {
     /// `macPromiscuousMode` (7.4.2): pass every frame up instead of filtering
     /// on the addresses above.
     pub promiscuous: Option<bool>,
-    /// Acknowledge received frames that request it (7.5.6.4).
-    pub auto_ack_rx: Option<bool>,
-    /// Wait for the acknowledgement of transmitted frames that request it.
-    pub auto_ack_tx: Option<bool>,
     /// Keep the receiver on while idle (`macRxOnWhenIdle`, IEEE 802.15.4
     /// 7.4.2).
     pub rx_on_when_idle: Option<bool>,
 }
 
 impl MacConfig {
-    /// Attributes of a device operating as a member of a network: filtering on
-    /// its addresses, acknowledging and expecting acknowledgements.
+    /// Attributes of a device operating as a member of a network, filtering on
+    /// its addresses.
     pub fn joined(channel: u8, pan_id: PanId, short_address: ShortAddress) -> Self {
         Self {
             channel: Some(channel),
             pan_id: Some(pan_id),
             short_address: Some(short_address),
             promiscuous: Some(false),
-            auto_ack_rx: Some(true),
-            auto_ack_tx: Some(true),
             rx_on_when_idle: None,
         }
     }
@@ -380,9 +375,9 @@ struct State<R: RadioDriver> {
     radio: R,
     delay: R::Delay,
     seq: frame::SeqNumber,
-    // the radio filter cannot be read back
-    short_address: Option<u16>,
-    rx_on_when_idle: bool,
+    // the configuration the MAC stands by; operations may override it briefly
+    config: RadioConfig,
+    applied: RadioConfig,
     ieee_address: u64,
 }
 
@@ -409,14 +404,16 @@ impl<R: RadioDriver> Mlme<R> {
         let seed = radio.random_u32();
         // xorshift is stuck at zero
         let seed = if seed == 0 { 0x9e37_79b9 } else { seed };
+        let config = RadioConfig::default();
+        radio.configure(&config);
 
         Self {
             state: FairMutex::new(State {
                 radio,
                 delay: delay.clone(),
                 seq: frame::SeqNumber::new(seed as u8),
-                short_address: None,
-                rx_on_when_idle: false,
+                config,
+                applied: config,
                 ieee_address,
             }),
             delay,
@@ -458,7 +455,7 @@ impl<R: RadioDriver> State<R> {
     fn source_address(&self, pan_id: PanId) -> Address {
         frame::source_address(
             pan_id,
-            self.short_address,
+            self.config.short_address,
             ExtendedAddress(self.ieee_address),
         )
     }
@@ -467,12 +464,18 @@ impl<R: RadioDriver> State<R> {
         e.into()
     }
 
-    // put `macRxOnWhenIdle` back after an operation that forced the receiver
-    // on: a battery device that keeps listening never sleeps again
-    fn restore_rx_when_idle(&mut self) {
-        self.radio.set_rx_when_idle(self.rx_on_when_idle);
-        if !self.rx_on_when_idle {
-            self.radio.sleep();
+    // every reconfiguration restarts the radio, so skip the ones that change nothing
+    fn apply(&mut self, config: RadioConfig) {
+        if config != self.applied {
+            self.radio.configure(&config);
+            self.applied = config;
+        }
+    }
+
+    fn listening(&self) -> RadioConfig {
+        RadioConfig {
+            rx_on_when_idle: true,
+            ..self.config
         }
     }
 
@@ -575,8 +578,11 @@ impl<R: RadioDriver> State<R> {
         duration: u8,
         found: &mut PanDescriptorList,
     ) -> Result<(), MacError> {
-        self.radio.set_channel(channel);
-        self.radio.set_promiscuous(false);
+        self.apply(RadioConfig {
+            channel,
+            promiscuous: false,
+            ..self.listening()
+        });
 
         let (request, written) = frame::beacon_request(self.seq.next());
         if let Err(e) = self.transmit_unacked(&request[..written]).await {
@@ -631,7 +637,6 @@ impl<R: RadioDriver> State<R> {
         }
 
         defmt_or_log::debug!("[MLME-SCAN] start scan");
-        self.radio.set_rx_when_idle(true);
 
         let mut found = PanDescriptorList::new();
         for channel in channels {
@@ -646,7 +651,7 @@ impl<R: RadioDriver> State<R> {
             }
         }
 
-        self.restore_rx_when_idle();
+        self.apply(self.config);
 
         defmt_or_log::debug!("[MLME-SCAN] success, {} descriptors", found.len());
         Ok(ScanResult {
@@ -662,15 +667,22 @@ impl<R: RadioDriver> State<R> {
         capabilities: CapabilityInformation,
     ) -> Result<AssociationResponse, MacError> {
         // filter so the indirect association response is acked (7.5.6.4)
-        self.radio.set_channel(channel);
-        self.radio.set_pan_id(Some(dest.pan_id().0));
-        self.radio.set_short_address(None);
-        self.radio.set_promiscuous(false);
-        self.radio.set_rx_when_idle(true);
-        self.short_address = None;
+        self.config = RadioConfig {
+            channel,
+            pan_id: Some(dest.pan_id().0),
+            short_address: None,
+            promiscuous: false,
+            ..self.config
+        };
+        self.apply(self.listening());
 
         let result = self.associate_listening(dest, capabilities).await;
-        self.restore_rx_when_idle();
+        if let Ok(response) = &result
+            && response.status == AssociationStatus::Successful
+        {
+            self.config.short_address = Some(response.association_address.0);
+        }
+        self.apply(self.config);
         result
     }
 
@@ -724,10 +736,6 @@ impl<R: RadioDriver> State<R> {
             response.association_address.0
         );
 
-        let short = response.association_address.0;
-        self.radio.set_short_address(Some(short));
-        self.short_address = Some(short);
-
         Ok(response)
     }
 
@@ -754,9 +762,9 @@ impl<R: RadioDriver> State<R> {
         coord_address: Address,
         buf: &mut [u8],
     ) -> Result<(usize, u8), MacError> {
-        self.radio.set_rx_when_idle(true);
+        self.apply(self.listening());
         let result = self.poll_listening(coord_address, buf).await;
-        self.restore_rx_when_idle();
+        self.apply(self.config);
         result
     }
 
@@ -809,29 +817,17 @@ impl<R: RadioDriver> State<R> {
         Ok(())
     }
 
-    fn configure(&mut self, config: MacConfig) {
-        if let Some(channel) = config.channel {
-            self.radio.set_channel(channel);
-        }
-        if let Some(pan_id) = config.pan_id {
-            self.radio.set_pan_id(Some(pan_id.0));
-        }
-        if let Some(short_address) = config.short_address {
-            self.radio.set_short_address(Some(short_address.0));
-            self.short_address = Some(short_address.0);
-        }
-        if let Some(promiscuous) = config.promiscuous {
-            self.radio.set_promiscuous(promiscuous);
-        }
-        if let Some(on) = config.rx_on_when_idle {
-            self.rx_on_when_idle = on;
-            self.radio.set_rx_when_idle(on);
-            if !on {
-                self.radio.sleep();
-            }
-        }
-        // auto_ack_* not passed down: each driver keeps its own radio acking,
-        // and `AckRequest` covers whether a tx waits for one
+    fn update_config(&mut self, update: MacConfig) {
+        let config = &mut self.config;
+        config.channel = update.channel.unwrap_or(config.channel);
+        config.pan_id = update.pan_id.map(|pan_id| pan_id.0).or(config.pan_id);
+        config.short_address = update
+            .short_address
+            .map(|address| address.0)
+            .or(config.short_address);
+        config.promiscuous = update.promiscuous.unwrap_or(config.promiscuous);
+        config.rx_on_when_idle = update.rx_on_when_idle.unwrap_or(config.rx_on_when_idle);
+        self.apply(self.config);
     }
 }
 
@@ -849,7 +845,7 @@ impl<R: RadioDriver> Mlme<R> {
             defmt_or_log::error!("[MAC] radio lock queue full, skipping configure");
             return;
         };
-        state.configure(config);
+        state.update_config(config);
     }
 
     /// MLME-SCAN.request (7.1.11); active scans only.
@@ -1044,7 +1040,7 @@ mod tests {
             frame_protection: false,
             allocate_address: true,
         };
-        let error = block_on(mlme.associate(11, COORD, capabilities)).unwrap_err();
+        let error = block_on(mlme.associate(13, COORD, capabilities)).unwrap_err();
 
         assert!(matches!(error, MacError::NoData), "got {error:?}");
         let attempts =
@@ -1054,16 +1050,29 @@ mod tests {
             attempts,
             "each of the {ASSOCIATE_REQUEST_RETRIES} rounds exhausts its frame retries"
         );
-        assert_eq!(
-            radio.channel(),
-            11,
-            "the handshake runs on the given channel"
+        let handshake = radio.configs()[1];
+        assert_eq!(handshake.channel, 13, "the handshake runs on the given channel");
+        assert_eq!(handshake.pan_id, Some(PAN.0), "and filters on the parent's PAN");
+        assert!(handshake.rx_on_when_idle, "with the receiver on");
+        assert!(
+            !radio.config().rx_on_when_idle,
+            "a failed handshake must not leave the receiver on"
         );
-        assert_eq!(
-            radio.pan_id(),
-            Some(PAN.0),
-            "and filters on the parent's PAN"
-        );
+    }
+
+    #[test]
+    fn a_poll_listens_and_then_restores_the_standing_configuration() {
+        let radio = MockRadio::acking();
+        let mlme = Mlme::new(radio.clone());
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678))));
+        let standing = radio.config();
+
+        let mut buf = [0u8; 64];
+        let _ = block_on(mlme.poll_data(COORD, &mut buf));
+
+        let configs = radio.configs();
+        assert!(configs[configs.len() - 2].rx_on_when_idle, "listens for the response");
+        assert_eq!(radio.config(), standing);
     }
 
     #[test]
@@ -1113,22 +1122,31 @@ mod tests {
     }
 
     #[test]
-    fn configure_programs_the_filter_and_sleeps_a_receiver_left_idle() {
+    fn configure_merges_into_the_standing_configuration() {
         // 7.4.2
         let radio = MockRadio::acking();
         let mlme = Mlme::new(radio.clone());
 
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678))));
 
-        assert_eq!(radio.channel(), 15, "phyCurrentChannel");
-        assert_eq!(radio.pan_id(), Some(PAN.0), "macPANId");
-        assert_eq!(radio.short_address(), Some(0x5678), "macShortAddress");
-        assert!(!radio.slept(), "nothing asked the radio to sleep yet");
+        assert_eq!(
+            radio.config(),
+            RadioConfig {
+                channel: 15,
+                pan_id: Some(PAN.0),
+                short_address: Some(0x5678),
+                promiscuous: false,
+                rx_on_when_idle: false,
+            }
+        );
 
-        block_on(mlme.configure(MacConfig::rx_on_when_idle(false)));
+        block_on(mlme.configure(MacConfig::rx_on_when_idle(true)));
+        assert!(radio.config().rx_on_when_idle);
+        assert_eq!(radio.config().short_address, Some(0x5678), "kept");
 
-        assert!(!radio.rx_when_idle());
-        assert!(radio.slept(), "a battery device must not be left listening");
+        let applied = radio.configs().len();
+        block_on(mlme.configure(MacConfig::rx_on_when_idle(true)));
+        assert_eq!(radio.configs().len(), applied, "an unchanged config is not reapplied");
     }
 
     #[test]

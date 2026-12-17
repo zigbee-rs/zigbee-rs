@@ -15,6 +15,7 @@ use zigbee_types::select;
 use crate::frame::FCS_LEN;
 use crate::mlme::MacError;
 use crate::radio::AckRequest;
+use crate::radio::RadioConfig;
 use crate::radio::RadioDriver;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
@@ -58,14 +59,13 @@ pub struct Ieee802154Driver<'a> {
     config: Config,
     // EUI-64 derived from the factory-burned eFuse MAC address
     ieee_address: ieee802154::mac::ExtendedAddress,
-    rx_on_when_idle: bool,
     rx_drained: u32,
     receiving: Option<WakeLock>,
 }
 
 impl<'a> Ieee802154Driver<'a> {
-    /// Take over the radio peripheral. The extended address comes from the
-    /// chip's eFuse MAC, the rest of the configuration from `config`.
+    /// Takes over the radio peripheral, configured by `config` until the
+    /// [`Mlme`](crate::mlme::Mlme) applies its own addressing and channel.
     pub fn new(ieee802154: Ieee802154<'a>, config: Config) -> Self {
         let mac_bytes: [u8; 6] = efuse::base_mac_address()
             .as_bytes()
@@ -77,7 +77,6 @@ impl<'a> Ieee802154Driver<'a> {
             driver: ieee802154,
             config,
             ieee_address,
-            rx_on_when_idle: false,
             rx_drained: 0,
             receiving: None,
         };
@@ -90,33 +89,22 @@ impl<'a> Ieee802154Driver<'a> {
             .driver
             .set_tx_failed_callback_fn(Self::tx_failed_callback);
 
-        driver.update_driver_config(|_| {});
+        driver.apply(false);
 
         driver
     }
 
-    fn update_driver_config(&mut self, update_fn: impl Fn(&mut Config)) {
-        update_fn(&mut self.config);
-        let receiver_on = self.rx_on_when_idle;
+    fn apply(&mut self, rx_on_when_idle: bool) {
         self.config.auto_ack_tx = true;
         self.config.auto_ack_rx = true;
-        self.config.rx_when_idle = receiver_on;
-        self.config.modem_sleep = !receiver_on;
+        self.config.rx_when_idle = rx_on_when_idle;
+        self.config.modem_sleep = !rx_on_when_idle;
         self.config.ext_addr = Some(self.ieee_address.0);
         self.driver.set_config(self.config);
-    }
-
-    fn set_rx_on_when_idle(&mut self, on: bool) {
-        self.rx_on_when_idle = on;
-        self.idle();
-    }
-
-    fn idle(&mut self) {
-        self.update_driver_config(|_| {});
         // config applies only when rx or tx starts and start_receive is a
         // no-op while receiving so stop first
         self.driver.sleep();
-        if self.rx_on_when_idle {
+        if rx_on_when_idle {
             self.receiving.get_or_insert_with(WakeLock::new);
             self.driver.start_receive();
         } else {
@@ -188,28 +176,12 @@ impl RadioDriver for Ieee802154Driver<'_> {
         Rng::new().random()
     }
 
-    fn set_channel(&mut self, channel: u8) {
-        self.update_driver_config(|config| config.channel = channel);
-    }
-
-    fn set_pan_id(&mut self, pan_id: Option<u16>) {
-        self.update_driver_config(|config| config.pan_id = pan_id);
-    }
-
-    fn set_short_address(&mut self, address: Option<u16>) {
-        self.update_driver_config(|config| config.short_addr = address);
-    }
-
-    fn set_promiscuous(&mut self, on: bool) {
-        self.update_driver_config(|config| config.promiscuous = on);
-    }
-
-    fn set_rx_when_idle(&mut self, on: bool) {
-        self.set_rx_on_when_idle(on);
-    }
-
-    fn sleep(&mut self) {
-        self.idle();
+    fn configure(&mut self, config: &RadioConfig) {
+        self.config.channel = config.channel;
+        self.config.pan_id = config.pan_id;
+        self.config.short_addr = config.short_address;
+        self.config.promiscuous = config.promiscuous;
+        self.apply(config.rx_on_when_idle);
     }
 
     async fn transmit(&mut self, psdu: &[u8], ack: AckRequest) -> Result<TxOutcome, Self::Error> {
