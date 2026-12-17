@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::vec::Vec;
 
 use core::future::pending;
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering;
 use core::future::poll_fn;
 use core::task::Poll;
 use std::time::Duration;
@@ -32,6 +34,7 @@ use crate::mlme::MacError;
 use crate::radio::AckRequest;
 use crate::radio::RadioConfig;
 use crate::radio::RadioDriver;
+use crate::radio::RandomSource;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
 use crate::radio::TxOutcome;
@@ -212,6 +215,7 @@ impl RadioDriver for MockRadio {
     type Error = MacError;
     type Delay = MockDelay;
     type RxWaiter = MockRxWaiter;
+    type Random = MockRandom;
 
     fn delay(&self) -> Self::Delay {
         MockDelay
@@ -221,12 +225,12 @@ impl RadioDriver for MockRadio {
         MockRxWaiter(self.clone())
     }
 
-    fn ieee_address(&self) -> u64 {
-        self.with_state(|s| s.ieee_address.unwrap_or(MOCK_IEEE_ADDRESS))
+    fn random(&self) -> Self::Random {
+        MockRandom(AtomicU32::new(0x1234_5678))
     }
 
-    fn random_u32(&mut self) -> u32 {
-        0x1234_5678
+    fn ieee_address(&self) -> u64 {
+        self.with_state(|s| s.ieee_address.unwrap_or(MOCK_IEEE_ADDRESS))
     }
 
     fn configure(&mut self, config: &RadioConfig) {
@@ -256,6 +260,20 @@ impl RadioDriver for MockRadio {
 
 /// Resolves while frames are queued; never wakes otherwise.
 pub struct MockRxWaiter(MockRadio);
+
+/// A deterministic xorshift sequence.
+pub struct MockRandom(AtomicU32);
+
+impl RandomSource for MockRandom {
+    fn random_u32(&self) -> u32 {
+        let mut x = self.0.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0.store(x, Ordering::Relaxed);
+        x
+    }
+}
 
 impl RxWaiter for MockRxWaiter {
     async fn wait(&self) {

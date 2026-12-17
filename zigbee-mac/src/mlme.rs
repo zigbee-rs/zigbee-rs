@@ -1,7 +1,5 @@
 //! The MAC sublayer management entity (MLME), independent of the radio.
 use core::ops::Range;
-use core::sync::atomic::AtomicU32;
-use core::sync::atomic::Ordering;
 
 use byte::BytesExt;
 use embedded_hal_async::delay::DelayNs;
@@ -28,6 +26,7 @@ use crate::frame;
 use crate::radio::AckRequest;
 use crate::radio::RadioConfig;
 use crate::radio::RadioDriver;
+use crate::radio::RandomSource;
 use crate::radio::RxWaiter;
 
 pub const MAX_IEEE802154_CHANNELS: usize = 27;
@@ -372,7 +371,6 @@ struct State<R: RadioDriver> {
     seq: frame::SeqNumber,
     config: RadioConfig,
     applied: RadioConfig,
-    ieee_address: u64,
 }
 
 /// The MAC sublayer management entity over a [`RadioDriver`].
@@ -383,8 +381,8 @@ pub struct Mlme<R: RadioDriver> {
     state: FairMutex<State<R>>,
     delay: R::Delay,
     rx: R::RxWaiter,
+    random: R::Random,
     ieee_address: u64,
-    rng: AtomicU32,
 }
 
 impl<R: RadioDriver> Mlme<R> {
@@ -393,9 +391,7 @@ impl<R: RadioDriver> Mlme<R> {
         let ieee_address = radio.ieee_address();
         let delay = radio.delay();
         let rx = radio.rx_waiter();
-        let seed = radio.random_u32();
-        // xorshift is stuck at zero
-        let seed = if seed == 0 { 0x9e37_79b9 } else { seed };
+        let random = radio.random();
         let config = RadioConfig::default();
         radio.configure(&config);
 
@@ -403,15 +399,14 @@ impl<R: RadioDriver> Mlme<R> {
             state: FairMutex::new(State {
                 radio,
                 delay: delay.clone(),
-                seq: frame::SeqNumber::new(seed as u8),
+                seq: frame::SeqNumber::new(random.random_u32() as u8),
                 config,
                 applied: config,
-                ieee_address,
             }),
             delay,
             rx,
+            random,
             ieee_address,
-            rng: AtomicU32::new(seed),
         }
     }
 
@@ -508,17 +503,12 @@ impl<R: RadioDriver> Mlme<R> {
         self.lock().await?.transmit_data(dest, payload).await
     }
 
-    /// A non-cryptographic random `u32`.
+    /// A random `u32`, not necessarily cryptographic.
     pub fn random_u32(&self) -> u32 {
-        let mut x = self.rng.load(Ordering::Relaxed);
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng.store(x, Ordering::Relaxed);
-        x
+        self.random.random_u32()
     }
 
-    /// A non-cryptographic random `u8`.
+    /// A random `u8`, not necessarily cryptographic.
     pub fn random_u8(&self) -> u8 {
         (self.random_u32() & 0xff) as u8
     }
@@ -529,7 +519,7 @@ impl<R: RadioDriver> State<R> {
         frame::source_address(
             pan_id,
             self.config.short_address,
-            ExtendedAddress(self.ieee_address),
+            ExtendedAddress(self.radio.ieee_address()),
         )
     }
 
@@ -762,7 +752,7 @@ impl<R: RadioDriver> State<R> {
         capabilities: CapabilityInformation,
     ) -> Result<AssociationResponse, MacError> {
         // 7.3.1.1
-        let source = Address::Extended(PanId::broadcast(), ExtendedAddress(self.ieee_address));
+        let source = Address::Extended(PanId::broadcast(), ExtendedAddress(self.radio.ieee_address()));
         let timeout_us = u64::from(A_RESPONSE_WAIT_TIME) * 16;
 
         // listen for a direct answer first, then poll for indirect delivery
@@ -813,7 +803,7 @@ impl<R: RadioDriver> State<R> {
         &mut self,
         timeout_us: u64,
     ) -> Result<Option<AssociationResponse>, MacError> {
-        let ieee_address = self.ieee_address;
+        let ieee_address = self.radio.ieee_address();
         self.recv_matching(timeout_us, |decoded, _| match decoded.content {
             FrameContent::Command(Command::AssociationResponse(short_addr, status)) => {
                 Some(AssociationResponse {

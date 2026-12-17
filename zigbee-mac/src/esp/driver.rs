@@ -23,6 +23,7 @@ use crate::mlme::MacError;
 use crate::radio::AckRequest;
 use crate::radio::RadioConfig;
 use crate::radio::RadioDriver;
+use crate::radio::RandomSource;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
 use crate::radio::TxOutcome;
@@ -158,6 +159,7 @@ impl RadioDriver for Ieee802154Driver<'_> {
     type Error = MacError;
     type Delay = embassy_time::Delay;
     type RxWaiter = RxPending;
+    type Random = Rng;
 
     fn delay(&self) -> Self::Delay {
         embassy_time::Delay
@@ -167,13 +169,14 @@ impl RadioDriver for Ieee802154Driver<'_> {
         RxPending
     }
 
+    fn random(&self) -> Self::Random {
+        Rng::new()
+    }
+
     fn ieee_address(&self) -> u64 {
         self.ieee_address.0
     }
 
-    fn random_u32(&mut self) -> u32 {
-        Rng::new().random()
-    }
 
     fn configure(&mut self, config: &RadioConfig) {
         self.config.channel = config.channel;
@@ -233,6 +236,12 @@ impl RadioDriver for Ieee802154Driver<'_> {
                 lqi: rssi_to_lqi(rssi),
             }));
         }
+    }
+}
+
+impl RandomSource for Rng {
+    fn random_u32(&self) -> u32 {
+        self.random()
     }
 }
 

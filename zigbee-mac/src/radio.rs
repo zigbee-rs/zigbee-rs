@@ -78,6 +78,12 @@ pub trait RxWaiter {
     async fn wait(&self);
 }
 
+/// A source of random numbers that works independently of the radio.
+pub trait RandomSource {
+    /// A random `u32`, not necessarily cryptographic.
+    fn random_u32(&self) -> u32;
+}
+
 /// An IEEE 802.15.4 radio.
 ///
 /// Implementations need no locking; [`Mlme`] serialises access.
@@ -93,17 +99,20 @@ pub trait RadioDriver {
     /// Waits for received frames.
     type RxWaiter: RxWaiter;
 
+    /// The random number source.
+    type Random: RandomSource;
+
     /// Returns a [`Self::Delay`]; called once.
     fn delay(&self) -> Self::Delay;
 
     /// Returns a [`Self::RxWaiter`]; called once.
     fn rx_waiter(&self) -> Self::RxWaiter;
 
-    /// The device's EUI-64; called once.
-    fn ieee_address(&self) -> u64;
+    /// Returns a [`Self::Random`]; called once.
+    fn random(&self) -> Self::Random;
 
-    /// A non-cryptographic seed for the MAC; must differ between boots.
-    fn random_u32(&mut self) -> u32;
+    /// The device's EUI-64.
+    fn ieee_address(&self) -> u64;
 
     /// Applies `config` in full, putting the radio to sleep when it is not
     /// to receive while idle.

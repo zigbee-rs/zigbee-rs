@@ -49,7 +49,9 @@ zigbee-mac = "0.1"   # no backend feature
 
 ```rust
 use zigbee_mac::mlme::Mlme;
-use zigbee_mac::radio::{AckRequest, RadioConfig, RadioDriver, RxMeta, RxWaiter, TxOutcome};
+use zigbee_mac::radio::{
+    AckRequest, RadioConfig, RadioDriver, RandomSource, RxMeta, RxWaiter, TxOutcome,
+};
 
 struct MyRadio { /* ... */ }
 
@@ -59,7 +61,8 @@ impl RadioDriver for MyRadio {
     type Delay = MyDelay;   // any `embedded_hal_async::delay::DelayNs`; the MAC
                             // times out with yours rather than imposing a timer
     type RxWaiter = MyRxWaiter; // wakes the MAC when a frame arrives
-    // the delay, the rx waiter, the address, a random word,
+    type Random = MyRng;        // any `RandomSource`, usable without the radio
+    // the delay, the rx waiter, the random source, the address,
     // `configure(&RadioConfig)`, `transmit` and `try_receive`
 }
 
