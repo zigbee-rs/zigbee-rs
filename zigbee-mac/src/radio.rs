@@ -68,12 +68,13 @@ impl Default for RadioConfig {
 
 /// Waits for inbound frames without touching the radio.
 ///
-/// [`Mlme`] keeps one of these outside its radio lock, so a receive that is
-/// waiting does not hold the radio against a concurrent transmit.
+/// Several tasks may wait at once, e.g. the receive loop and an operation
+/// holding the radio inside [`Mlme`].
 ///
 /// [`Mlme`]: crate::mlme::Mlme
 pub trait RxWaiter {
-    /// Resolves once the radio has reported a frame.
+    /// Resolves while the radio holds frames [`RadioDriver::try_receive`] has
+    /// not yet taken.
     ///
     /// A spurious wake is allowed: the caller re-checks the queue with
     /// [`RadioDriver::try_receive`] either way.

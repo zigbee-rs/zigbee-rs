@@ -254,9 +254,7 @@ impl RadioDriver for MockRadio {
     }
 }
 
-/// Resolves while [`MockRadio::queue_psdu`] has left something queued, and
-/// never otherwise: nothing feeds the mock's queue once a call is under way,
-/// so the caller's own timeout is what ends the wait.
+/// Resolves while frames are queued; never wakes otherwise.
 pub struct MockRxWaiter(MockRadio);
 
 impl RxWaiter for MockRxWaiter {

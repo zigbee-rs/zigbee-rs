@@ -1,8 +1,14 @@
+use core::cell::RefCell;
+use core::future::poll_fn;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
+use core::task::Poll;
+
+use critical_section::Mutex;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
+use embassy_sync::waitqueue::MultiWakerRegistration;
 use embassy_time::Timer;
 use esp_hal::efuse;
 use esp_hal::rng::Rng;
@@ -34,13 +40,13 @@ enum TxEvent {
 }
 
 static TX_SIGNAL: Signal<CriticalSectionRawMutex, TxEvent> = Signal::new();
-static RX_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-// `Ieee802154::raw_received` writes the RxStart command before it pops the
-// queue, which restarts reception and costs a frame still on the air, so the
-// queue is only read while this has moved past what the driver last drained.
-// A single `Signal` cannot stand in for the count: it holds one slot, so two
-// frames arriving back to back merge into one wake-up.
+// reading the queue restarts rx and aborts a frame on the air, so it is read
+// only while frames are reported that were not yet drained
 static RX_REPORTED: AtomicU32 = AtomicU32::new(0);
+static RX_DRAINED: AtomicU32 = AtomicU32::new(0);
+// the receive loop and an operation holding the radio may wait at once
+static RX_WAKERS: Mutex<RefCell<MultiWakerRegistration<4>>> =
+    Mutex::new(RefCell::new(MultiWakerRegistration::new()));
 
 // safety net above the hardware's 200ms ack wait; exceeding this with both
 // tx-done and tx-failed wired means a genuinely lost interrupt
@@ -59,7 +65,6 @@ pub struct Ieee802154Driver<'a> {
     config: Config,
     // EUI-64 derived from the factory-burned eFuse MAC address
     ieee_address: ieee802154::mac::ExtendedAddress,
-    rx_drained: u32,
     receiving: Option<WakeLock>,
 }
 
@@ -77,7 +82,6 @@ impl<'a> Ieee802154Driver<'a> {
             driver: ieee802154,
             config,
             ieee_address,
-            rx_drained: 0,
             receiving: None,
         };
 
@@ -113,8 +117,10 @@ impl<'a> Ieee802154Driver<'a> {
     }
 
     fn rx_callback() {
-        RX_REPORTED.fetch_add(1, Ordering::Relaxed);
-        RX_SIGNAL.signal(());
+        critical_section::with(|cs| {
+            RX_REPORTED.fetch_add(1, Ordering::Relaxed);
+            RX_WAKERS.borrow_ref_mut(cs).wake();
+        });
     }
 
     fn tx_callback() {
@@ -158,14 +164,14 @@ impl<'a> Ieee802154Driver<'a> {
 impl RadioDriver for Ieee802154Driver<'_> {
     type Error = MacError;
     type Delay = embassy_time::Delay;
-    type RxWaiter = RxSignal;
+    type RxWaiter = RxPending;
 
     fn delay(&self) -> Self::Delay {
         embassy_time::Delay
     }
 
     fn rx_waiter(&self) -> Self::RxWaiter {
-        RxSignal
+        RxPending
     }
 
     fn ieee_address(&self) -> u64 {
@@ -210,13 +216,12 @@ impl RadioDriver for Ieee802154Driver<'_> {
     fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<RxMeta>, Self::Error> {
         loop {
             let reported = RX_REPORTED.load(Ordering::Relaxed);
-            if reported == self.rx_drained {
+            if reported == RX_DRAINED.load(Ordering::Relaxed) {
                 return Ok(None);
             }
             let Some(raw) = self.driver.raw_received() else {
-                // anything reported during the read bumps the count again, so
-                // the next call still reads the queue
-                self.rx_drained = reported;
+                // a frame reported during the read keeps the counts apart
+                RX_DRAINED.store(reported, Ordering::Relaxed);
                 return Ok(None);
             };
             // data[0] is the phr; rssi replaces the first fcs byte
@@ -237,11 +242,20 @@ impl RadioDriver for Ieee802154Driver<'_> {
     }
 }
 
-/// The radio's receive notification, usable while the radio itself is locked.
-pub struct RxSignal;
+/// Resolves while the radio holds frames not yet received.
+pub struct RxPending;
 
-impl RxWaiter for RxSignal {
+impl RxWaiter for RxPending {
     async fn wait(&self) {
-        RX_SIGNAL.wait().await;
+        poll_fn(|cx| {
+            critical_section::with(|cs| {
+                if RX_REPORTED.load(Ordering::Relaxed) != RX_DRAINED.load(Ordering::Relaxed) {
+                    return Poll::Ready(());
+                }
+                RX_WAKERS.borrow_ref_mut(cs).register(cx.waker());
+                Poll::Pending
+            })
+        })
+        .await;
     }
 }

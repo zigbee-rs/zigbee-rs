@@ -32,9 +32,7 @@ use crate::radio::RxWaiter;
 
 pub const MAX_IEEE802154_CHANNELS: usize = 27;
 
-/// How many networks one scan reports, across all channels together. A
-/// `no_std` build is bound by the list's own capacity; an `alloc` build takes
-/// a bound too, or the beacons on the air decide how much memory it uses.
+/// The most networks one scan reports, across all channels.
 #[cfg(not(feature = "alloc"))]
 pub const MAX_PAN_DESCRIPTOR_SIZE: usize = MAX_IEEE802154_CHANNELS;
 #[cfg(feature = "alloc")]
@@ -923,8 +921,6 @@ mod tests {
     use core::task::Poll;
     use core::task::Waker;
     use std::thread::yield_now;
-    use std::time::Duration;
-    use std::time::Instant;
 
     use ieee802154::mac::ShortAddress as MacShortAddress;
     use ieee802154::mac::beacon::BeaconOrder;
@@ -954,19 +950,15 @@ mod tests {
         let radio = MockRadio::acking();
         let mlme = Mlme::new(radio.clone());
         let mut buf = [0u8; frame::MAX_PHY_PACKET_SIZE];
+        let mut cx = Context::from_waker(Waker::noop());
 
-        let started = Instant::now();
-        block_on(async {
-            select! {
-                _ = mlme.receive(&mut buf) => panic!("no frame was queued"),
-                result = mlme.transmit_data(COORD, &[1, 2, 3]) => result.unwrap(),
-            }
-        });
+        let mut receive = pin!(mlme.receive(&mut buf));
+        assert!(receive.as_mut().poll(&mut cx).is_pending(), "no frame queued");
 
+        let mut transmit = pin!(mlme.transmit_data(COORD, &[1, 2, 3]));
         assert!(
-            started.elapsed() < Duration::from_millis(20),
-            "the transmit waited {:?} for an idle receive to release the radio",
-            started.elapsed()
+            matches!(transmit.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
+            "the waiting receive must not hold the radio"
         );
         assert_eq!(radio.transmissions().len(), 1);
     }
