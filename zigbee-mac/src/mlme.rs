@@ -780,7 +780,8 @@ impl<R: RadioDriver> State<R> {
                 self.radio.sleep();
             }
         }
-        // auto_ack_* not passed down: radios always ack, `AckRequest` covers waiting
+        // auto_ack_* not passed down: each driver keeps its own radio acking,
+        // and `AckRequest` covers whether a tx waits for one
     }
 }
 

@@ -95,6 +95,8 @@ impl<'a> Ieee802154Driver<'a> {
     pub fn update_driver_config(&mut self, update_fn: impl Fn(&mut Config)) {
         update_fn(&mut self.config);
         let receiver_on = self.listening || self.rx_on_when_idle;
+        self.config.auto_ack_tx = true;
+        self.config.auto_ack_rx = true;
         self.config.rx_when_idle = receiver_on;
         self.config.modem_sleep = !receiver_on;
         self.config.ext_addr = Some(self.ieee_address.0);
