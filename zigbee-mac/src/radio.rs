@@ -37,6 +37,20 @@ pub struct RxMeta {
     pub lqi: u8,
 }
 
+/// Waits for inbound frames without touching the radio.
+///
+/// [`Mlme`] keeps one of these outside its radio lock, so a receive that is
+/// waiting does not hold the radio against a concurrent transmit.
+///
+/// [`Mlme`]: crate::mlme::Mlme
+pub trait RxWaiter {
+    /// Resolves once the radio has reported a frame.
+    ///
+    /// A spurious wake is allowed: the caller re-checks the queue with
+    /// [`RadioDriver::try_receive`] either way.
+    async fn wait(&self);
+}
+
 /// An IEEE 802.15.4 radio.
 ///
 /// Implementations need no locking; [`Mlme`] serialises access.
@@ -49,8 +63,14 @@ pub trait RadioDriver {
     /// The platform delay the MAC uses for its timeouts.
     type Delay: DelayNs + Clone;
 
+    /// The receive notification, held outside the MAC's radio lock.
+    type RxWaiter: RxWaiter;
+
     /// Returns a [`Self::Delay`]; called once.
     fn delay(&self) -> Self::Delay;
+
+    /// Returns a [`Self::RxWaiter`]; called once.
+    fn rx_waiter(&self) -> Self::RxWaiter;
 
     /// The device's EUI-64; called once.
     fn ieee_address(&self) -> u64;
@@ -81,8 +101,24 @@ pub trait RadioDriver {
     /// A missing acknowledgement is `acked: false`, not an error.
     async fn transmit(&mut self, psdu: &[u8], ack: AckRequest) -> Result<TxOutcome, Self::Error>;
 
+    /// Takes an already received PSDU into `buf`, truncating to fit, and
+    /// returns `None` once none is left. Does not wait.
+    ///
+    /// Only the radio's own report of a frame may make this touch the
+    /// hardware, because polling a radio that is receiving can cost the frame
+    /// it is in the middle of.
+    fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<RxMeta>, Self::Error>;
+
     /// Receives the next PSDU into `buf`, truncating to fit.
     ///
-    /// Must be cancellation-safe.
-    async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error>;
+    /// Cancellation-safe: dropping the future leaves the frame queued.
+    async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error> {
+        let waiter = self.rx_waiter();
+        loop {
+            if let Some(meta) = self.try_receive(buf)? {
+                return Ok(meta);
+            }
+            waiter.wait().await;
+        }
+    }
 }

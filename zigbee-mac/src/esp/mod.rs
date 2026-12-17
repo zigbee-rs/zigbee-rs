@@ -1,5 +1,6 @@
 //! `esp-radio` backend for the ESP32-C6, -H2 and -C5.
 pub use crate::esp::driver::Ieee802154Driver;
+pub use crate::esp::driver::RxSignal;
 use crate::mlme::Mlme;
 
 mod driver;

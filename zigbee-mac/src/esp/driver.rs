@@ -1,3 +1,6 @@
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering;
+
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::Timer;
@@ -14,6 +17,7 @@ use crate::mlme::MacError;
 use crate::radio::AckRequest;
 use crate::radio::RadioDriver;
 use crate::radio::RxMeta;
+use crate::radio::RxWaiter;
 use crate::radio::TxOutcome;
 
 // raw frame buffer, phr included
@@ -30,6 +34,12 @@ enum TxEvent {
 
 static TX_SIGNAL: Signal<CriticalSectionRawMutex, TxEvent> = Signal::new();
 static RX_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+// `Ieee802154::raw_received` writes the RxStart command before it pops the
+// queue, which restarts reception and costs a frame still on the air, so the
+// queue is only read while this has moved past what the driver last drained.
+// A single `Signal` cannot stand in for the count: it holds one slot, so two
+// frames arriving back to back merge into one wake-up.
+static RX_REPORTED: AtomicU32 = AtomicU32::new(0);
 
 // safety net above the hardware's 200ms ack wait; exceeding this with both
 // tx-done and tx-failed wired means a genuinely lost interrupt
@@ -41,18 +51,21 @@ fn eui48_to_eui64(mac: [u8; 6]) -> u64 {
     u64::from_be_bytes([mac[0], mac[1], mac[2], 0xFF, 0xFE, mac[3], mac[4], mac[5]])
 }
 
+/// The 802.15.4 radio of an ESP32-C6, -H2 or -C5 as a
+/// [`RadioDriver`](crate::radio::RadioDriver).
 pub struct Ieee802154Driver<'a> {
     driver: Ieee802154<'a>,
     config: Config,
-    /// IEEE 802.15.4 extended (EUI-64) address derived from the
-    /// ESP32's factory-burned eFuse MAC address.
+    // EUI-64 derived from the factory-burned eFuse MAC address
     ieee_address: ieee802154::mac::ExtendedAddress,
     rx_on_when_idle: bool,
-    listening: bool,
+    rx_drained: u32,
     receiving: Option<WakeLock>,
 }
 
 impl<'a> Ieee802154Driver<'a> {
+    /// Take over the radio peripheral. The extended address comes from the
+    /// chip's eFuse MAC, the rest of the configuration from `config`.
     pub fn new(ieee802154: Ieee802154<'a>, config: Config) -> Self {
         let mac_bytes: [u8; 6] = efuse::base_mac_address()
             .as_bytes()
@@ -65,7 +78,7 @@ impl<'a> Ieee802154Driver<'a> {
             config,
             ieee_address,
             rx_on_when_idle: false,
-            listening: false,
+            rx_drained: 0,
             receiving: None,
         };
 
@@ -82,19 +95,9 @@ impl<'a> Ieee802154Driver<'a> {
         driver
     }
 
-    /// The device's IEEE 802.15.4 extended (EUI-64) address.
-    pub fn ieee_address(&self) -> ieee802154::mac::ExtendedAddress {
-        self.ieee_address
-    }
-
-    /// The assigned short address, if any.
-    pub fn short_address(&self) -> Option<u16> {
-        self.config.short_addr
-    }
-
-    pub fn update_driver_config(&mut self, update_fn: impl Fn(&mut Config)) {
+    fn update_driver_config(&mut self, update_fn: impl Fn(&mut Config)) {
         update_fn(&mut self.config);
-        let receiver_on = self.listening || self.rx_on_when_idle;
+        let receiver_on = self.rx_on_when_idle;
         self.config.auto_ack_tx = true;
         self.config.auto_ack_rx = true;
         self.config.rx_when_idle = receiver_on;
@@ -103,27 +106,17 @@ impl<'a> Ieee802154Driver<'a> {
         self.driver.set_config(self.config);
     }
 
-    pub fn set_rx_on_when_idle(&mut self, on: bool) {
+    fn set_rx_on_when_idle(&mut self, on: bool) {
         self.rx_on_when_idle = on;
         self.idle();
     }
 
-    pub fn listen(&mut self) {
-        self.listening = true;
-        self.idle();
-    }
-
-    pub fn end_listen(&mut self) {
-        self.listening = false;
-        self.idle();
-    }
-
-    pub fn idle(&mut self) {
+    fn idle(&mut self) {
         self.update_driver_config(|_| {});
         // config applies only when rx or tx starts and start_receive is a
         // no-op while receiving so stop first
         self.driver.sleep();
-        if self.listening || self.rx_on_when_idle {
+        if self.rx_on_when_idle {
             self.receiving.get_or_insert_with(WakeLock::new);
             self.driver.start_receive();
         } else {
@@ -132,6 +125,7 @@ impl<'a> Ieee802154Driver<'a> {
     }
 
     fn rx_callback() {
+        RX_REPORTED.fetch_add(1, Ordering::Relaxed);
         RX_SIGNAL.signal(());
     }
 
@@ -159,48 +153,31 @@ impl<'a> Ieee802154Driver<'a> {
         }
     }
 
-    /// Whether the most recent transmission was acknowledged. Only meaningful
-    /// for acknowledgment-requested frames.
-    pub fn last_tx_acked(&self) -> bool {
+    fn last_tx_acked(&self) -> bool {
         self.driver.get_ack_frame().is_some()
     }
 
-    /// The frame-pending bit of the acknowledgment to the most recent
-    /// transmission, if one was received. `Some(true)` means the recipient has
-    /// data buffered for this device (IEEE 802.15.4 7.2.1.1.3).
-    pub fn last_ack_frame_pending(&self) -> Option<bool> {
+    // frame pending means the recipient has data buffered for us (7.2.1.1.3)
+    fn last_ack_frame_pending(&self) -> Option<bool> {
         // data[0] is the PHR length; data[1] is the low byte of the MAC frame
         // control field, whose bit 4 is the frame-pending flag
         self.driver
             .get_ack_frame()
             .and_then(|ack| ack.data.get(1).map(|fcf| fcf & 0x10 != 0))
     }
-
-    /// Clear the RX-available signal. The signal is level-held, so a caller
-    /// drains the queue first and resets only once it comes up empty.
-    pub fn reset_rx_signal(&self) {
-        RX_SIGNAL.reset();
-    }
-
-    /// Wait until the hardware signals a frame is available in the RX queue.
-    /// Does not reset the signal, so a frame already queued returns at once.
-    pub async fn wait_rx_available(&self) {
-        RX_SIGNAL.wait().await;
-    }
-
-    /// Enter RX mode explicitly. Needed after channel changes or
-    /// initial startup before the first TX triggers `rx_when_idle`.
-    pub fn start_receive(&mut self) {
-        self.driver.start_receive();
-    }
 }
 
 impl RadioDriver for Ieee802154Driver<'_> {
     type Error = MacError;
     type Delay = embassy_time::Delay;
+    type RxWaiter = RxSignal;
 
     fn delay(&self) -> Self::Delay {
         embassy_time::Delay
+    }
+
+    fn rx_waiter(&self) -> Self::RxWaiter {
+        RxSignal
     }
 
     fn ieee_address(&self) -> u64 {
@@ -258,27 +235,41 @@ impl RadioDriver for Ieee802154Driver<'_> {
         }
     }
 
-    async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error> {
+    fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<RxMeta>, Self::Error> {
         loop {
-            // draining restarts rx and would abort a frame still on the air
-            self.wait_rx_available().await;
-            if let Some(raw) = self.driver.raw_received() {
-                // data[0] is the phr; rssi replaces the first fcs byte
-                let phr = usize::from(raw.data[0]);
-                if phr < FCS_LEN || phr >= raw.data.len() {
-                    defmt_or_log::debug!("[MAC] discarding frame with PHR {}", phr);
-                    continue;
-                }
-                let rssi = raw.data[phr - 1] as i8;
-                let psdu = &raw.data[1..][..phr - FCS_LEN];
-                let len = psdu.len().min(buf.len());
-                buf[..len].copy_from_slice(&psdu[..len]);
-                return Ok(RxMeta {
-                    len,
-                    lqi: rssi_to_lqi(rssi),
-                });
+            let reported = RX_REPORTED.load(Ordering::Relaxed);
+            if reported == self.rx_drained {
+                return Ok(None);
             }
-            self.reset_rx_signal();
+            let Some(raw) = self.driver.raw_received() else {
+                // anything reported during the read bumps the count again, so
+                // the next call still reads the queue
+                self.rx_drained = reported;
+                return Ok(None);
+            };
+            // data[0] is the phr; rssi replaces the first fcs byte
+            let phr = usize::from(raw.data[0]);
+            if phr < FCS_LEN || phr >= raw.data.len() {
+                defmt_or_log::debug!("[MAC] discarding frame with PHR {}", phr);
+                continue;
+            }
+            let rssi = raw.data[phr - 1] as i8;
+            let psdu = &raw.data[1..][..phr - FCS_LEN];
+            let len = psdu.len().min(buf.len());
+            buf[..len].copy_from_slice(&psdu[..len]);
+            return Ok(Some(RxMeta {
+                len,
+                lqi: rssi_to_lqi(rssi),
+            }));
         }
+    }
+}
+
+/// The radio's receive notification, usable while the radio itself is locked.
+pub struct RxSignal;
+
+impl RxWaiter for RxSignal {
+    async fn wait(&self) {
+        RX_SIGNAL.wait().await;
     }
 }

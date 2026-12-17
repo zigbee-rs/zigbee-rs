@@ -27,10 +27,17 @@ use crate::fair_mutex::FairMutexGuard;
 use crate::frame;
 use crate::radio::AckRequest;
 use crate::radio::RadioDriver;
+use crate::radio::RxWaiter;
 
 pub const MAX_IEEE802154_CHANNELS: usize = 27;
 
-pub const MAX_PAN_DESCRIPTOR_SIZE: usize = 27;
+/// How many networks one scan reports, across all channels together. A
+/// `no_std` build is bound by the list's own capacity; an `alloc` build takes
+/// a bound too, or the beacons on the air decide how much memory it uses.
+#[cfg(not(feature = "alloc"))]
+pub const MAX_PAN_DESCRIPTOR_SIZE: usize = MAX_IEEE802154_CHANNELS;
+#[cfg(feature = "alloc")]
+pub const MAX_PAN_DESCRIPTOR_SIZE: usize = 256;
 
 pub const A_BASE_SLOT_DURATION: u32 = 60;
 pub const A_NUM_SUPER_FRAME_SLOTS: u32 = 16;
@@ -187,7 +194,6 @@ pub type PanDescriptorList = alloc::vec::Vec<PanDescriptor>;
 #[cfg(not(feature = "alloc"))]
 pub type PanDescriptorList = heapless::Vec<PanDescriptor, MAX_PAN_DESCRIPTOR_SIZE>;
 
-// bounds the alloc list too, which would otherwise grow without limit
 pub(crate) fn push_pan_descriptor(list: &mut PanDescriptorList, descriptor: PanDescriptor) -> bool {
     if list.len() >= MAX_PAN_DESCRIPTOR_SIZE {
         return false;
@@ -370,9 +376,6 @@ const ASSOCIATE_POLL_RETRIES: u8 = 5;
 
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
-// bounds how long an idle receive can hold off a transmit
-const RECEIVE_SLICE_MS: u64 = 50;
-
 struct State<R: RadioDriver> {
     radio: R,
     delay: R::Delay,
@@ -391,6 +394,8 @@ pub struct Mlme<R: RadioDriver> {
     state: FairMutex<State<R>>,
     // outside the lock so the lock itself can time out
     delay: R::Delay,
+    // outside the lock so an idle receive waits without holding the radio
+    rx: R::RxWaiter,
     ieee_address: u64,
     rng: AtomicU32,
 }
@@ -400,6 +405,7 @@ impl<R: RadioDriver> Mlme<R> {
     pub fn new(mut radio: R) -> Self {
         let ieee_address = radio.ieee_address();
         let delay = radio.delay();
+        let rx = radio.rx_waiter();
         let seed = radio.random_u32();
         // xorshift is stuck at zero
         let seed = if seed == 0 { 0x9e37_79b9 } else { seed };
@@ -414,6 +420,7 @@ impl<R: RadioDriver> Mlme<R> {
                 ieee_address,
             }),
             delay,
+            rx,
             ieee_address,
             rng: AtomicU32::new(seed),
         }
@@ -438,12 +445,11 @@ impl<R: RadioDriver> Mlme<R> {
         loop {
             {
                 let mut state = self.lock().await?;
-                if let Some(received) = state.recv_data(RECEIVE_SLICE_MS * 1000, buf).await? {
+                if let Some(received) = state.try_recv_data(buf)? {
                     return Ok(received);
                 }
             }
-            // let queued waiters take the lock
-            self.wait_ms(1).await;
+            self.rx.wait().await;
         }
     }
 }
@@ -513,7 +519,6 @@ impl<R: RadioDriver> State<R> {
                     .map_err(|e: R::Error| e.into())?;
                 let Ok(decoded) = psdu[..meta.len].read_with::<Frame<'_>>(&mut 0, FooterMode::None)
                 else {
-                    defmt_or_log::debug!("[MAC] undecodable frame, len={}", meta.len);
                     continue;
                 };
                 if let Some(found) = f(&decoded, meta.lqi) {
@@ -527,17 +532,17 @@ impl<R: RadioDriver> State<R> {
         }
     }
 
-    // an indirect response is never a broadcast, so `unicast_only` skips ambient traffic
-    async fn recv_data_frame(
+    // the indirect response to a data request is never a broadcast, so
+    // ambient broadcast traffic cannot end the wait for one
+    async fn recv_indirect_data(
         &mut self,
         timeout_us: u64,
-        unicast_only: bool,
         buf: &mut [u8],
     ) -> Result<Option<(usize, u8)>, MacError> {
         let mut out = None;
         let found = self
             .recv_matching(timeout_us, |decoded, lqi| {
-                if unicast_only && frame::is_broadcast_destination(decoded.header.destination) {
+                if frame::is_broadcast_destination(decoded.header.destination) {
                     return None;
                 }
                 frame::copy_data_payload(&decoded.content, decoded.payload, lqi, buf)
@@ -547,12 +552,21 @@ impl<R: RadioDriver> State<R> {
         Ok(found.and(out))
     }
 
-    async fn recv_data(
-        &mut self,
-        timeout_us: u64,
-        buf: &mut [u8],
-    ) -> Result<Option<(usize, u8)>, MacError> {
-        self.recv_data_frame(timeout_us, false, buf).await
+    // empties the queue, keeping the first data frame addressed to this device
+    fn try_recv_data(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
+        let mut psdu = [0u8; frame::MAX_PHY_PACKET_SIZE];
+        while let Some(meta) = self.radio.try_receive(&mut psdu).map_err(Self::radio_err)? {
+            let Ok(decoded) = psdu[..meta.len].read_with::<Frame<'_>>(&mut 0, FooterMode::None)
+            else {
+                continue;
+            };
+            if let Some(data) =
+                frame::copy_data_payload(&decoded.content, decoded.payload, meta.lqi, buf)
+            {
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
     }
 
     async fn scan_channel_active(
@@ -761,7 +775,7 @@ impl<R: RadioDriver> State<R> {
         }
 
         let timeout_us = u64::from(A_MAX_FRAME_RESPONSE_TIME) * 16;
-        match self.recv_data_frame(timeout_us, true, buf).await? {
+        match self.recv_indirect_data(timeout_us, buf).await? {
             None | Some((0, _)) => {
                 defmt_or_log::trace!("[MLME-POLL] no data");
                 Err(MacError::NoData)
@@ -913,6 +927,8 @@ mod tests {
     use core::task::Poll;
     use core::task::Waker;
     use std::thread::yield_now;
+    use std::time::Duration;
+    use std::time::Instant;
 
     use ieee802154::mac::ShortAddress as MacShortAddress;
     use ieee802154::mac::beacon::BeaconOrder;
@@ -935,6 +951,28 @@ mod tests {
             }
             yield_now();
         }
+    }
+
+    #[test]
+    fn a_waiting_receive_does_not_hold_the_radio_against_a_transmit() {
+        let radio = MockRadio::acking();
+        let mlme = Mlme::new(radio.clone());
+        let mut buf = [0u8; frame::MAX_PHY_PACKET_SIZE];
+
+        let started = Instant::now();
+        block_on(async {
+            select! {
+                _ = mlme.receive(&mut buf) => panic!("no frame was queued"),
+                result = mlme.transmit_data(COORD, &[1, 2, 3]) => result.unwrap(),
+            }
+        });
+
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "the transmit waited {:?} for an idle receive to release the radio",
+            started.elapsed()
+        );
+        assert_eq!(radio.transmissions().len(), 1);
     }
 
     #[test]
@@ -1138,11 +1176,12 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_keeps_at_most_one_descriptor_per_channel() {
+    fn a_scan_caps_the_pan_descriptor_list() {
         let mut found = PanDescriptorList::new();
         for i in 0..MAX_PAN_DESCRIPTOR_SIZE {
+            let channel = 11 + (i % 16) as u8;
             assert!(
-                push_pan_descriptor(&mut found, descriptor(11 + i as u8)),
+                push_pan_descriptor(&mut found, descriptor(channel)),
                 "descriptor {i} should fit"
             );
         }

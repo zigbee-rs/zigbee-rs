@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::vec::Vec;
 
+use core::future::pending;
+use core::future::poll_fn;
 use core::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
@@ -30,6 +32,7 @@ use crate::mlme::MacError;
 use crate::radio::AckRequest;
 use crate::radio::RadioDriver;
 use crate::radio::RxMeta;
+use crate::radio::RxWaiter;
 use crate::radio::TxOutcome;
 
 /// The default EUI-64 [`MockRadio`] reports.
@@ -217,7 +220,7 @@ pub struct MockDelay;
 impl DelayNs for MockDelay {
     async fn delay_ns(&mut self, ns: u32) {
         let deadline = Instant::now() + Duration::from_nanos(u64::from(ns));
-        core::future::poll_fn(|cx| {
+        poll_fn(|cx| {
             if Instant::now() >= deadline {
                 Poll::Ready(())
             } else {
@@ -232,9 +235,14 @@ impl DelayNs for MockDelay {
 impl RadioDriver for MockRadio {
     type Error = MacError;
     type Delay = MockDelay;
+    type RxWaiter = MockRxWaiter;
 
     fn delay(&self) -> Self::Delay {
         MockDelay
+    }
+
+    fn rx_waiter(&self) -> Self::RxWaiter {
+        MockRxWaiter(self.clone())
     }
 
     fn ieee_address(&self) -> u64 {
@@ -280,14 +288,25 @@ impl RadioDriver for MockRadio {
         })
     }
 
-    async fn receive(&mut self, buf: &mut [u8]) -> Result<RxMeta, Self::Error> {
-        let queued = self.with_state(|s| (!s.rx.is_empty()).then(|| s.rx.remove(0)));
-        let Some(psdu) = queued else {
-            core::future::pending::<()>().await;
-            unreachable!("pending never completes")
+    fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<RxMeta>, Self::Error> {
+        let Some(psdu) = self.with_state(|s| (!s.rx.is_empty()).then(|| s.rx.remove(0))) else {
+            return Ok(None);
         };
         let len = psdu.len().min(buf.len());
         buf[..len].copy_from_slice(&psdu[..len]);
-        Ok(RxMeta { len, lqi: 255 })
+        Ok(Some(RxMeta { len, lqi: 255 }))
+    }
+}
+
+/// Resolves while [`MockRadio::queue_psdu`] has left something queued, and
+/// never otherwise: nothing feeds the mock's queue once a call is under way,
+/// so the caller's own timeout is what ends the wait.
+pub struct MockRxWaiter(MockRadio);
+
+impl RxWaiter for MockRxWaiter {
+    async fn wait(&self) {
+        if self.0.with_state(|s| s.rx.is_empty()) {
+            pending::<()>().await;
+        }
     }
 }
