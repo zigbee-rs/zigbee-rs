@@ -177,10 +177,12 @@ pub(crate) fn data(
     let offset = &mut 0;
     buf.write_with(offset, header, &Some(&mut SecurityContext::no_security()))?;
     let hdr_len = *offset;
-    let payload_len = payload.len().min(buf.len() - hdr_len - FCS_LEN);
-    buf[hdr_len..hdr_len + payload_len].copy_from_slice(&payload[..payload_len]);
+    if payload.len() > buf.len() - hdr_len - FCS_LEN {
+        return Err(MacError::FrameTooLong);
+    }
+    buf[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
 
-    Ok(hdr_len + payload_len)
+    Ok(hdr_len + payload.len())
 }
 
 pub(crate) fn copy_data_payload(
@@ -401,15 +403,26 @@ mod tests {
     }
 
     #[test]
-    fn a_data_frame_keeps_the_fcs_space_free() {
+    fn a_data_frame_refuses_a_payload_that_does_not_fit() {
         let mut buf = [0u8; MAX_PHY_PACKET_SIZE];
+        let source = Address::Short(PAN, ShortAddress(0x1234));
         let dest = Address::Short(PAN, ShortAddress(0x0000));
-        let source = Some(Address::Short(PAN, ShortAddress(0x1234)));
-        let written = data(1, dest, source, &[0xaa; 200], &mut buf).unwrap();
+        let payload = [0xaa; MAX_PHY_PACKET_SIZE];
+
+        let hdr_len = data(1, dest, Some(source), &[], &mut buf).unwrap();
+        let capacity = MAX_PHY_PACKET_SIZE - hdr_len - FCS_LEN;
+
         assert_eq!(
-            written + FCS_LEN,
-            MAX_PHY_PACKET_SIZE,
-            "a truncated payload must still leave room for the FCS"
+            data(2, dest, Some(source), &payload[..capacity], &mut buf).unwrap(),
+            MAX_PHY_PACKET_SIZE - FCS_LEN,
+            "the largest payload that leaves room for the fcs"
+        );
+        assert!(
+            matches!(
+                data(3, dest, Some(source), &payload[..=capacity], &mut buf),
+                Err(MacError::FrameTooLong)
+            ),
+            "one byte more is refused, not cut short"
         );
     }
 
