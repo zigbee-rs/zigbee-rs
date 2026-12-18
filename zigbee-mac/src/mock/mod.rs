@@ -120,6 +120,14 @@ impl MockRadio {
         self.queue_psdu(buf[..written].to_vec());
     }
 
+    /// Queues a data frame whose frame pending bit announces more data for
+    /// the receiver (7.2.1.1.3).
+    pub fn queue_data_frame_with_more_pending(&self, from: Address, to: Address, payload: &[u8]) {
+        self.queue_data_frame(from, to, payload);
+        // frame pending is bit 4 of the frame control field
+        self.with_state(|s| s.rx.last_mut().expect("just queued")[0] |= 0x10);
+    }
+
     /// Queues an association response for reception (7.3.2).
     pub fn queue_association_response(
         &self,

@@ -595,10 +595,14 @@ where
         .await
     }
 
-    /// Wait until the network layer needs a data poll to receive a response
-    /// from the parent (IEEE 802.15.4 7.5.6.3).
+    /// Wait until the stack needs a data poll: for an awaited response, or for
+    /// data the parent still holds (IEEE 802.15.4 7.5.6.3, 7.2.1.1.3).
     pub async fn wait_poll_request(&self) {
         self.poll_request.wait().await;
+    }
+
+    pub(crate) fn request_poll(&self) {
+        self.poll_request.signal();
     }
 
     /// Restart the local end-device timeout after evidence that the parent
@@ -966,7 +970,13 @@ where
     async fn poll_parent(&self, buf: &mut [u8]) -> Result<Option<usize>, NetworkError> {
         let coord_addr = self.parent_address()?;
         match self.mac.poll_data(coord_addr, buf).await {
-            Ok((len, _lqi)) => Ok(Some(len)),
+            Ok(data) => {
+                // IEEE 802.15.4 7.2.1.1.3: the parent holds more for us
+                if data.frame_pending {
+                    self.poll_request.signal();
+                }
+                Ok(Some(data.len))
+            }
             Err(MacError::NoData) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -2789,6 +2799,29 @@ mod tests {
         // a joined device's radio filters on its addresses, which is what the
         // stack's resume does on every boot
         assert!(block_on(nlme.resume()), "the seeded nib is a joined one");
+    }
+
+    #[test]
+    fn a_poll_asks_for_another_while_the_parent_holds_more() {
+        // IEEE 802.15.4 7.2.1.1.3
+        let radio = MockRadio::acking();
+        let (_guard, nlme) = make_nlme(radio.clone());
+        seed_joined_nib(&nlme);
+        let parent = Address::Short(PanId(0xAAAA), MacShortAddress(0x0000));
+        let us = Address::Short(PanId(0xAAAA), MacShortAddress(0x1234));
+        radio.queue_data_frame_with_more_pending(parent, us, b"first");
+        radio.queue_data_frame(parent, us, b"last");
+        let mut buf = [0u8; 64];
+
+        assert_eq!(block_on(nlme.poll_parent(&mut buf)).unwrap(), Some(5));
+        assert!(
+            nlme.poll_request.is_set(),
+            "the receive loop polls again without waiting for its timer"
+        );
+        nlme.poll_request.reset();
+
+        assert_eq!(block_on(nlme.poll_parent(&mut buf)).unwrap(), Some(4));
+        assert!(!nlme.poll_request.is_set());
     }
 
     #[test]
