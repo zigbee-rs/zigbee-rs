@@ -444,13 +444,11 @@ impl<R: RadioDriver> Mlme<R> {
 
     /// MLME-SET.request of the addressing attributes (7.4.2) and the
     /// operating channel.
-    pub async fn configure(&self, config: MacConfig) {
-        // no error to return, so wait without a timeout
-        let Ok(mut state) = self.state.lock().await else {
-            defmt_or_log::error!("[MAC] radio lock queue full, skipping configure");
-            return;
-        };
-        state.update_config(config);
+    ///
+    /// The radio keeps filtering on the attributes it had when this fails.
+    pub async fn configure(&self, config: MacConfig) -> Result<(), MacError> {
+        self.lock().await?.update_config(config);
+        Ok(())
     }
 
     /// MLME-SCAN.request (7.1.11); active scans only.
@@ -902,13 +900,16 @@ mod tests {
     use core::task::Context;
     use core::task::Poll;
     use core::task::Waker;
+    use std::boxed::Box;
     use std::thread::yield_now;
+    use std::vec::Vec;
 
     use ieee802154::mac::ShortAddress as MacShortAddress;
     use ieee802154::mac::beacon::BeaconOrder;
     use ieee802154::mac::beacon::SuperframeOrder;
 
     use super::*;
+    use crate::fair_mutex::MAX_WAITERS;
     use crate::mock::MOCK_IEEE_ADDRESS;
     use crate::mock::MockRadio;
     use crate::radio::TxOutcome;
@@ -1048,7 +1049,7 @@ mod tests {
     fn a_poll_listens_and_then_restores_the_standing_configuration() {
         let radio = MockRadio::acking();
         let mlme = Mlme::new(radio.clone());
-        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678))));
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678)))).unwrap();
         let standing = radio.config();
 
         let mut buf = [0u8; 64];
@@ -1114,7 +1115,7 @@ mod tests {
         let radio = MockRadio::acking();
         let mlme = Mlme::new(radio.clone());
 
-        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678))));
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678)))).unwrap();
 
         assert_eq!(
             radio.config(),
@@ -1127,16 +1128,48 @@ mod tests {
             }
         );
 
-        block_on(mlme.configure(MacConfig::rx_on_when_idle(true)));
+        block_on(mlme.configure(MacConfig::rx_on_when_idle(true))).unwrap();
         assert!(radio.config().rx_on_when_idle);
         assert_eq!(radio.config().short_address, Some(0x5678), "kept");
 
         let applied = radio.configs().len();
-        block_on(mlme.configure(MacConfig::rx_on_when_idle(true)));
+        block_on(mlme.configure(MacConfig::rx_on_when_idle(true))).unwrap();
         assert_eq!(
             radio.configs().len(),
             applied,
             "an unchanged config is not reapplied"
+        );
+    }
+
+    #[test]
+    fn configure_reports_a_full_radio_lock_queue() {
+        let radio = MockRadio::with_outcomes(&[TxOutcome {
+            acked: true,
+            frame_pending: true,
+        }]);
+        let mlme = Mlme::new(radio);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut buf = [0u8; 64];
+
+        let mut holder = pin!(mlme.poll_data(COORD, &mut buf));
+        assert!(
+            holder.as_mut().poll(&mut cx).is_pending(),
+            "listening for the response holds the radio"
+        );
+        let mut queued: Vec<_> = (0..MAX_WAITERS)
+            .map(|_| Box::pin(mlme.configure(MacConfig::channel(15))))
+            .collect();
+        for waiter in &mut queued {
+            assert!(waiter.as_mut().poll(&mut cx).is_pending(), "queued");
+        }
+
+        let mut rejected = pin!(mlme.configure(MacConfig::channel(16)));
+        assert!(
+            matches!(
+                rejected.as_mut().poll(&mut cx),
+                Poll::Ready(Err(MacError::RadioLockQueueFull))
+            ),
+            "a dropped configuration leaves the radio filtering on stale addresses"
         );
     }
 

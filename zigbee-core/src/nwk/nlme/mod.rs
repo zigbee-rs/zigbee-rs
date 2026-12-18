@@ -435,7 +435,10 @@ where
             rx_on_when_idle: Some(nib.capability_information().receiver_on_when_idle()),
             ..MacConfig::joined(channel, PanId(nib.panid()), ShortAddress(network_address))
         };
-        self.mac.configure(config).await;
+        if self.mac.configure(config).await.is_err() {
+            defmt_or_log::warn!("[NWK] cannot program the radio, not resuming");
+            return false;
+        }
 
         true
     }
@@ -1542,11 +1545,16 @@ where
                             self.forget_discovered_networks();
 
                             // IEEE 802.15.4 7.3.1.1.2
-                            self.mac
+                            if self
+                                .mac
                                 .configure(MacConfig::rx_on_when_idle(
                                     request.capability_information.receiver_on_when_idle(),
                                 ))
-                                .await;
+                                .await
+                                .is_err()
+                            {
+                                return fail(NlmeJoinStatus::MacError);
+                            }
 
                             return NlmeJoinConfirm {
                                 status: NlmeJoinStatus::Success,
@@ -1765,12 +1773,17 @@ where
     ) -> NlmeJoinConfirm {
         // the receive path stored the assigned address; the hardware filter has
         // to follow it
-        self.mac
+        if self
+            .mac
             .configure(MacConfig {
                 rx_on_when_idle: Some(request.capability_information.receiver_on_when_idle()),
                 ..MacConfig::short_address(response.network_address)
             })
-            .await;
+            .await
+            .is_err()
+        {
+            return Self::join_failure(NlmeJoinStatus::MacError);
+        }
         self.forget_discovered_networks();
         // 3.2.2.13.3: nwkExtendedPANId names the network we are on again. a
         // rejoin request may carry the wildcard 0, which must not erase the
@@ -1828,7 +1841,7 @@ where
         }
         nib.update_panid(|value| *value = pan_id);
         nib.update_update_id(|value| *value = update_id);
-        self.mac.configure(MacConfig::channel(channel)).await;
+        self.mac.configure(MacConfig::channel(channel)).await.ok()?;
 
         Some((parent, channel))
     }

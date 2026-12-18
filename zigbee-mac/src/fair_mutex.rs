@@ -11,7 +11,7 @@ use core::task::Waker;
 use critical_section::Mutex;
 use heapless::Vec;
 
-const MAX_WAITERS: usize = 4;
+pub(crate) const MAX_WAITERS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
