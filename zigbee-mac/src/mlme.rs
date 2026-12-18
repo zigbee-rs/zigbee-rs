@@ -530,6 +530,15 @@ impl<R: RadioDriver> State<R> {
         e.into()
     }
 
+    fn address_filter(&self) -> frame::AddressFilter {
+        frame::AddressFilter {
+            pan_id: self.config.pan_id,
+            short_address: self.config.short_address,
+            ieee_address: self.radio.ieee_address(),
+            promiscuous: self.config.promiscuous,
+        }
+    }
+
     fn apply(&mut self, config: RadioConfig) {
         // each reconfiguration restarts the radio
         if config != self.applied {
@@ -606,10 +615,13 @@ impl<R: RadioDriver> State<R> {
         buf: &mut [u8],
     ) -> Result<Option<(usize, u8)>, MacError> {
         let mut out = None;
+        let filter = self.address_filter();
         let found = self
             .recv_matching(timeout_us, |decoded, lqi| {
                 // an indirect response is never a broadcast
-                if frame::is_broadcast_destination(decoded.header.destination) {
+                if frame::is_broadcast_destination(decoded.header.destination)
+                    || !filter.accepts(decoded.header.destination)
+                {
                     return None;
                 }
                 frame::copy_data_payload(&decoded.content, decoded.payload, lqi, buf)
@@ -621,11 +633,15 @@ impl<R: RadioDriver> State<R> {
 
     fn try_recv_data(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
         let mut psdu = [0u8; frame::MAX_PHY_PACKET_SIZE];
+        let filter = self.address_filter();
         while let Some(meta) = self.radio.try_receive(&mut psdu).map_err(Self::radio_err)? {
             let Ok(decoded) = psdu[..meta.len].read_with::<Frame<'_>>(&mut 0, FooterMode::None)
             else {
                 continue;
             };
+            if !filter.accepts(decoded.header.destination) {
+                continue;
+            }
             if let Some(data) =
                 frame::copy_data_payload(&decoded.content, decoded.payload, meta.lqi, buf)
             {
@@ -810,15 +826,21 @@ impl<R: RadioDriver> State<R> {
         timeout_us: u64,
     ) -> Result<Option<AssociationResponse>, MacError> {
         let ieee_address = self.radio.ieee_address();
-        self.recv_matching(timeout_us, |decoded, _| match decoded.content {
-            FrameContent::Command(Command::AssociationResponse(short_addr, status)) => {
-                Some(AssociationResponse {
-                    device_address: IeeeAddress(ieee_address),
-                    association_address: ShortAddress(short_addr.0),
-                    status,
-                })
+        let filter = self.address_filter();
+        self.recv_matching(timeout_us, |decoded, _| {
+            if !filter.accepts(decoded.header.destination) {
+                return None;
             }
-            _ => None,
+            match decoded.content {
+                FrameContent::Command(Command::AssociationResponse(short_addr, status)) => {
+                    Some(AssociationResponse {
+                        device_address: IeeeAddress(ieee_address),
+                        association_address: ShortAddress(short_addr.0),
+                        status,
+                    })
+                }
+                _ => None,
+            }
         })
         .await
     }
@@ -921,6 +943,7 @@ mod tests {
 
     const PAN: PanId = PanId(0x1234);
     const COORD: Address = Address::Short(PAN, MacShortAddress(0x0000));
+    const US: u16 = 0x1234;
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         let mut future = pin!(future);
@@ -1075,7 +1098,8 @@ mod tests {
             frame_pending: true,
         }]);
         let mlme = Mlme::new(radio.clone());
-        let us = Address::Short(PAN, MacShortAddress(0x1234));
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
+        let us = Address::Short(PAN, MacShortAddress(US));
         radio.queue_data_frame(
             COORD,
             Address::Short(PAN, MacShortAddress(0xffff)),
@@ -1096,15 +1120,16 @@ mod tests {
             frame_pending: true,
         }]);
         let mlme = Mlme::new(radio.clone());
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         radio.queue_association_response(
             COORD,
             ExtendedAddress(MOCK_IEEE_ADDRESS),
-            0x1234,
+            US,
             AssociationStatus::Successful,
         );
         radio.queue_data_frame(
             COORD,
-            Address::Short(PAN, MacShortAddress(0x1234)),
+            Address::Short(PAN, MacShortAddress(US)),
             b"the payload",
         );
 
@@ -1179,18 +1204,50 @@ mod tests {
     }
 
     #[test]
+    fn an_association_response_for_another_device_is_ignored() {
+        // 7.5.6.2; the mock radio has no address filter, and neither need a
+        // real one
+        let radio = MockRadio::acking();
+        let mlme = Mlme::new(radio.clone());
+        radio.queue_association_response(
+            COORD,
+            ExtendedAddress(MOCK_IEEE_ADDRESS ^ 0xff),
+            0x1234,
+            AssociationStatus::Successful,
+        );
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut associate = pin!(mlme.associate(
+            15,
+            COORD,
+            CapabilityInformation {
+                full_function_device: false,
+                mains_power: false,
+                idle_receive: false,
+                frame_protection: false,
+                allocate_address: true,
+            },
+        ));
+        assert!(
+            associate.as_mut().poll(&mut cx).is_pending(),
+            "a response naming another device must not complete the association"
+        );
+    }
+
+    #[test]
     fn a_timed_out_poll_does_not_consume_a_frame_that_arrives_later() {
         let radio = MockRadio::with_outcomes(&[TxOutcome {
             acked: true,
             frame_pending: true,
         }]);
         let mlme = Mlme::new(radio.clone());
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         let mut buf = [0u8; 64];
 
         let error = block_on(mlme.poll_data(COORD, &mut buf)).unwrap_err();
         assert!(matches!(error, MacError::NoData), "got {error:?}");
 
-        radio.queue_data_frame(COORD, Address::Short(PAN, MacShortAddress(0x1234)), b"late");
+        radio.queue_data_frame(COORD, Address::Short(PAN, MacShortAddress(US)), b"late");
         let (len, _) = block_on(mlme.receive(&mut buf)).expect("the late frame should survive");
 
         assert_eq!(&buf[..len], b"late");

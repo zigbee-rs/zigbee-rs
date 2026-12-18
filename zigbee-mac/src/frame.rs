@@ -56,6 +56,39 @@ pub(crate) fn broadcast_destination(dest: Address) -> Address {
     Address::Short(dest.pan_id(), ShortAddress(0xffff))
 }
 
+// the addresses this device answers to (7.5.6.2), as the hardware filter has
+// them; a driver whose radio cannot filter is still safe above the trait
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AddressFilter {
+    pub(crate) pan_id: Option<u16>,
+    pub(crate) short_address: Option<u16>,
+    pub(crate) ieee_address: u64,
+    pub(crate) promiscuous: bool,
+}
+
+impl AddressFilter {
+    pub(crate) fn accepts(&self, destination: Option<Address>) -> bool {
+        if self.promiscuous {
+            return true;
+        }
+        // a frame without a destination addresses the pan coordinator (7.2.1.1.3)
+        let Some(destination) = destination else {
+            return false;
+        };
+        let pan_id = destination.pan_id().0;
+        if pan_id != PanId::broadcast().0 && self.pan_id.is_some_and(|own| own != pan_id) {
+            return false;
+        }
+        if is_broadcast(destination) {
+            return true;
+        }
+        match destination {
+            Address::Short(_, ShortAddress(address)) => Some(address) == self.short_address,
+            Address::Extended(_, ExtendedAddress(address)) => address == self.ieee_address,
+        }
+    }
+}
+
 pub(crate) fn beacon_request(seq: u8) -> ([u8; 10], usize) {
     ([0x3, 0x8, seq, 0xff, 0xff, 0xff, 0xff, 0x7, 0x0, 0x0], 8)
 }
@@ -234,6 +267,65 @@ mod tests {
         assert!(!is_broadcast(Address::Short(PAN, ShortAddress(0xfff7))));
         assert!(!is_broadcast(Address::Extended(PAN, EXT)));
         assert!(!is_broadcast_destination(None));
+    }
+
+    #[test]
+    fn the_address_filter_takes_only_frames_for_this_device() {
+        // 7.5.6.2
+        let filter = AddressFilter {
+            pan_id: Some(PAN.0),
+            short_address: Some(0x1234),
+            ieee_address: EXT.0,
+            promiscuous: false,
+        };
+
+        assert!(filter.accepts(Some(Address::Short(PAN, ShortAddress(0x1234)))));
+        assert!(filter.accepts(Some(Address::Extended(PAN, EXT))));
+        assert!(
+            filter.accepts(Some(Address::Short(PAN, ShortAddress(0xffff)))),
+            "the broadcast address"
+        );
+        assert!(
+            filter.accepts(Some(Address::Extended(PanId::broadcast(), EXT))),
+            "the broadcast pan, as an association response carries it"
+        );
+
+        assert!(!filter.accepts(Some(Address::Short(PAN, ShortAddress(0x5678)))));
+        assert!(!filter.accepts(Some(Address::Extended(PAN, ExtendedAddress(EXT.0 ^ 0xff)))));
+        assert!(
+            !filter.accepts(Some(Address::Short(PanId(0x0042), ShortAddress(0x1234)))),
+            "another pan"
+        );
+        assert!(!filter.accepts(None), "addressed to the pan coordinator");
+    }
+
+    #[test]
+    fn the_address_filter_answers_to_no_short_address_before_one_is_assigned() {
+        let filter = AddressFilter {
+            pan_id: Some(PAN.0),
+            short_address: None,
+            ieee_address: EXT.0,
+            promiscuous: false,
+        };
+
+        assert!(!filter.accepts(Some(Address::Short(PAN, ShortAddress(0x0000)))));
+        assert!(
+            filter.accepts(Some(Address::Extended(PAN, EXT))),
+            "an association response still arrives"
+        );
+    }
+
+    #[test]
+    fn promiscuous_mode_takes_every_frame() {
+        let filter = AddressFilter {
+            pan_id: Some(PAN.0),
+            short_address: Some(0x1234),
+            ieee_address: EXT.0,
+            promiscuous: true,
+        };
+
+        assert!(filter.accepts(None));
+        assert!(filter.accepts(Some(Address::Short(PanId(0x0042), ShortAddress(0x5678)))));
     }
 
     #[test]

@@ -117,7 +117,9 @@ pub trait RadioDriver {
     /// Applies `config` in full, putting the radio to sleep when it is not
     /// to receive while idle.
     ///
-    /// The radio must acknowledge received frames that request it.
+    /// The radio must acknowledge received frames that request it, and filter
+    /// inbound frames on `pan_id` and `short_address` unless `promiscuous` is
+    /// set: an acknowledgement sent for another device cannot be taken back.
     fn configure(&mut self, config: &RadioConfig);
 
     /// Transmits one PSDU with CSMA-CA, without retransmitting.

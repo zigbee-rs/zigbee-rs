@@ -2780,6 +2780,10 @@ mod tests {
         })
         .unwrap();
         nib.update_security_material_set(|value| *value = set);
+
+        // a joined device's radio filters on its addresses, which is what the
+        // stack's resume does on every boot
+        assert!(block_on(nlme.resume()), "the seeded nib is a joined one");
     }
 
     #[test]
@@ -3399,11 +3403,12 @@ mod tests {
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
         nlme.nib().update_channel_in_use(|value| *value = 0);
+        let channel = radio.config().channel;
 
         assert!(block_on(nlme.resume()));
         assert_eq!(
             radio.config().channel,
-            RadioConfig::default().channel,
+            channel,
             "the radio channel must be left alone"
         );
         assert!(
