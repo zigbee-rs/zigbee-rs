@@ -683,8 +683,11 @@ impl EspMlmeInner<'_> {
             &Some(&mut SecurityContext::no_security()),
         )?;
         let hdr_len = *offset;
-        let payload_len = payload.len().min(frame_buf.len() - hdr_len - 2);
-        frame_buf[hdr_len..hdr_len + payload_len].copy_from_slice(&payload[..payload_len]);
+        if payload.len() > frame_buf.len() - hdr_len - 2 {
+            return Err(MacError::FrameTooLong);
+        }
+        let payload_len = payload.len();
+        frame_buf[hdr_len..hdr_len + payload_len].copy_from_slice(payload);
         // 2-byte FCS placeholder (IEEE 802.15.4 7.2.1.8) — the hardware
         // computes the actual CRC-16 over the frame and overwrites these
         // bytes during transmission
