@@ -216,10 +216,13 @@ impl RadioDriver for Ieee802154Driver<'_> {
                 return Ok(None);
             }
             let Some(raw) = self.driver.raw_received() else {
-                // a frame reported during the read keeps the counts apart
+                // the queue held less than was reported, so resynchronise; a
+                // frame reported during the read keeps the counts apart
                 RX_DRAINED.store(reported, Ordering::Relaxed);
                 return Ok(None);
             };
+            // one report per queued frame, so taking one out settles one
+            RX_DRAINED.fetch_add(1, Ordering::Relaxed);
             // data[0] is the phr; rssi replaces the first fcs byte
             let phr = usize::from(raw.data[0]);
             if phr < FCS_LEN || phr >= raw.data.len() {
