@@ -1832,7 +1832,16 @@ where
         }
         nib.update_panid(|value| *value = pan_id);
         nib.update_update_id(|value| *value = update_id);
-        self.mac.configure(MacConfig::channel(channel)).await.ok()?;
+        // the network may have changed its pan id as well as its channel
+        // (3.6.1.4.2), and the filter has to follow both
+        self.mac
+            .configure(MacConfig {
+                channel: Some(channel),
+                pan_id: Some(PanId(pan_id)),
+                ..MacConfig::default()
+            })
+            .await
+            .ok()?;
 
         Some((parent, channel))
     }
@@ -3438,12 +3447,13 @@ mod tests {
     }
 
     #[test]
-    fn adopt_parent_follows_the_candidate_channel() {
+    fn adopt_parent_follows_the_candidate_channel_and_pan() {
         let radio = MockRadio::acking();
 
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
-        let mut candidate = make_neighbor(0xAAAA, 0x1234, 0xDEAD, 200, 1);
+        // the network changed its pan id as well as its channel (3.6.1.4.2)
+        let mut candidate = make_neighbor(0xBBBB, 0x1234, 0xDEAD, 200, 1);
         candidate.logical_channel = 20;
         candidate.update_id = 7;
         nlme.nib().update_neighbor_table(|table| {
@@ -3467,6 +3477,12 @@ mod tests {
             1
         );
         assert_eq!(radio.config().channel, 20, "the candidate's channel");
+        assert_eq!(nlme.nib().panid(), 0xBBBB);
+        assert_eq!(
+            radio.config().pan_id,
+            Some(0xBBBB),
+            "the filter follows the pan id, not only the channel"
+        );
     }
 
     #[test]
