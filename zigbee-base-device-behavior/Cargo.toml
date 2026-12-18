@@ -30,7 +30,6 @@ zigbee-mac.workspace = true
 zigbee-types.workspace = true
 
 [dev-dependencies]
-mockall.workspace = true
 zigbee-mac = { workspace = true, features = ["mock"] }
 zigbee-types.workspace = true
 
