@@ -59,7 +59,7 @@ details.
 | [`zigbee-core`](https://crates.io/crates/zigbee-core) | NWK, APS, security and ZDO — addressing, keys, trust center, discovery, joining ([Zigbee Specification R22](https://csa-iot.org/wp-content/uploads/2022/01/docs-05-3474-22-0csg-zigbee-specification-1.pdf)) |
 | [`zigbee-base-device-behavior`](https://crates.io/crates/zigbee-base-device-behavior) | Commissioning procedures every device must support ([BDB 3.0.1](https://csa-iot.org/wp-content/uploads/2022/12/16-02828-012-PRO-BDB-v3.0.1-Specification.pdf)) |
 | [`zigbee-cluster-library`](https://crates.io/crates/zigbee-cluster-library) | ZCL frames, attributes, reporting and standard clusters ([ZCL Rev 8](https://csa-iot.org/wp-content/uploads/2022/01/07-5123-08-Zigbee-Cluster-Library-1.pdf)) |
-| [`zigbee-mac`](https://crates.io/crates/zigbee-mac) | IEEE 802.15.4 MAC abstraction (`Mlme` trait) and the Espressif radio backend |
+| [`zigbee-mac`](https://crates.io/crates/zigbee-mac) | IEEE 802.15.4 MAC (MLME state machine) and the Espressif radio backend |
 | [`zigbee-types`](https://crates.io/crates/zigbee-types) | Shared types (`ShortAddress`, `IeeeAddress`, …) |
 
 ## 📺 Examples

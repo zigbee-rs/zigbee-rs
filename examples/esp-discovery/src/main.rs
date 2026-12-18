@@ -12,6 +12,7 @@ use heapless::Vec;
 use zigbee_core::nwk::nlme::Nlme;
 use zigbee_core::nwk::nlme::management::NetworkDescriptor;
 use zigbee_mac::esp::EspMlme;
+use zigbee_mac::esp::Ieee802154Driver;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -31,7 +32,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     zigbee_core::nwk::nib::init();
 
     let ieee802154 = Ieee802154::new(peripherals.IEEE802154).expect("init 802.15.4 radio");
-    let mac = EspMlme::new(ieee802154, Default::default());
+    let mac = EspMlme::new(Ieee802154Driver::new(ieee802154, Default::default()));
 
     let nwk = Nlme::new(mac, Delay);
 

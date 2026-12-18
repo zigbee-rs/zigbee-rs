@@ -173,7 +173,8 @@ pub enum NlmeJoinStatus {
     PanAtCapacity,
     /// MAC sub-layer reported PAN access denied.
     PanAccessDenied,
-    /// MAC association failed (forwarded from MLME-ASSOCIATE.confirm).
+    /// The MAC sub-layer failed: the association was refused
+    /// (MLME-ASSOCIATE.confirm) or the radio could not be programmed.
     MacError,
     // TODO: add more from 3.2.2.13.3
 }

@@ -8,6 +8,7 @@ use byte::TryWrite;
 use config::Config;
 use embedded_hal_async::delay::DelayNs;
 use zigbee_mac::mlme::Mlme;
+use zigbee_mac::radio::RadioDriver;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 
@@ -88,9 +89,9 @@ pub enum RejoinScan {
 /// `&self` and rely on the MAC's interior mutability plus atomic counters, so a
 /// single `ZigbeeDevice` can be shared (e.g. as `&'static`) between a receive
 /// loop and the application's transmit path.
-pub struct ZigbeeDevice<M, D> {
+pub struct ZigbeeDevice<R: RadioDriver, D> {
     config: Config,
-    nlme: Nlme<M, D>,
+    nlme: Nlme<R, D>,
     apsme: Apsme,
     // ZDP transaction sequence number (2.4.2), independent of the APS counter
     zdp_seq: AtomicU8,
@@ -236,9 +237,9 @@ const fn zdp_reply(cluster_id: u16, len: usize) -> ClusterReply {
     }
 }
 
-impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
+impl<R: RadioDriver, D: DelayNs + Clone> ZigbeeDevice<R, D> {
     /// Creates a new instance owning the given NWK management entity.
-    pub fn new(config: Config, nlme: Nlme<M, D>) -> Self {
+    pub fn new(config: Config, nlme: Nlme<R, D>) -> Self {
         let aps_counter_init = nlme.random_u8();
         let zdp_seq_init = nlme.random_u8();
         Self {
@@ -281,7 +282,7 @@ impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
 
     /// Access the owned NWK management entity (used by BDB during
     /// commissioning).
-    pub fn nlme(&self) -> &Nlme<M, D> {
+    pub fn nlme(&self) -> &Nlme<R, D> {
         &self.nlme
     }
 
@@ -1039,7 +1040,7 @@ impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
     }
 }
 
-impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
+impl<R: RadioDriver, D: DelayNs + Clone> ZigbeeDevice<R, D> {
     // build the ZDP response to a request served by this device, echoing the
     // request's transaction sequence number; None for no response
     fn build_zdp_response(
@@ -1130,6 +1131,8 @@ mod tests {
     use zigbee_mac::mlme::ScanResult;
     use zigbee_mac::mlme::ScanType;
 
+    use zigbee_mac::mock::MockRadio;
+
     use super::*;
     // NIB and AIB are process-wide singletons
     use crate::NoDelay;
@@ -1150,41 +1153,6 @@ mod tests {
     // requests naming anything else take the error paths under test
     const OUR_NWK_ADDR: u16 = 0x1234;
     const OTHER_NWK_ADDR: u16 = 0x9999;
-
-    mockall::mock! {
-        Mlme {}
-        impl Mlme for Mlme {
-            fn ieee_address(&self) -> IeeeAddress;
-            async fn configure(&self, config: MacConfig);
-            async fn scan_network(
-                &self,
-                ty: ScanType,
-                channels: core::ops::Range<u8>,
-                duration: u8,
-            ) -> Result<ScanResult, MacError>;
-            async fn associate(
-                &self,
-                channel: u8,
-                dest: Address,
-                capabilities: zigbee_mac::CapabilityInformation,
-            ) -> Result<AssociationResponse, MacError>;
-            async fn poll_data(
-                &self,
-                coord_address: Address,
-                buf: &mut [u8],
-            ) -> Result<(usize, u8), MacError>;
-            async fn receive(
-                &self,
-                buf: &mut [u8],
-            ) -> Result<(usize, u8), MacError>;
-            async fn transmit_data(
-                &self,
-                dest: Address,
-                payload: &[u8],
-            ) -> Result<(), MacError>;
-            fn random_u32(&self) -> u32;
-        }
-    }
 
     const NODE: NodeDescriptor = NodeDescriptor {
         logical_type: LogicalType::EndDevice,
@@ -1227,12 +1195,9 @@ mod tests {
         }
     }
 
-    fn make_device(logical_type: LogicalType) -> ZigbeeDevice<MockMlme, NoDelay> {
-        let mut mac = MockMlme::new();
-        mac.expect_ieee_address()
-            .return_const(IeeeAddress(0xa4c1_0000_0000_0001));
-        mac.expect_random_u32().return_const(0u32);
-        let nlme = Nlme::new(mac, NoDelay);
+    fn make_device(logical_type: LogicalType) -> ZigbeeDevice<MockRadio, NoDelay> {
+        let mlme = Mlme::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
+        let nlme = Nlme::new(mlme, NoDelay);
         let config = Config {
             device_type: logical_type,
             ..Config::default()

@@ -79,7 +79,9 @@ jobs:
       - name: Run tests (zigbee-mac)
         env:
           CARGO_INCREMENTAL: 0
-        run: cargo test --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log
+        run: |
+          cargo test --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log
+          cargo test --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log,alloc
 
   mac-backends:
     runs-on: ubuntu-latest
@@ -169,6 +171,9 @@ jobs:
         run: |
           cargo llvm-cov clean --workspace
           cargo llvm-cov --workspace --features log,alloc,in-memory-nib,storage --lcov --output-path ./lcov.info
+          cargo llvm-cov clean --manifest-path zigbee-mac/Cargo.toml
+          cargo llvm-cov --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log,alloc --ignore-filename-regex 'zigbee-(macros|types)/' --lcov --output-path ./lcov-mac.info
+          cat ./lcov-mac.info >> ./lcov.info
 
       - name: remove full path from coverage
         run: sed -i "s;$PWD/;;g" ./lcov.info

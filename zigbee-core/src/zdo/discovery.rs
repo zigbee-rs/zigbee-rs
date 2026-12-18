@@ -2,6 +2,7 @@
 
 use embedded_hal_async::delay::DelayNs;
 use zigbee_mac::mlme::Mlme;
+use zigbee_mac::radio::RadioDriver;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 
@@ -29,7 +30,7 @@ use crate::zdp::discovery::SimpleDescRsp;
 // (2.4.4.2.7 step 3.b)
 pub(super) const MAX_ENDPOINTS: usize = 16;
 
-impl<M: Mlme, D: DelayNs + Clone> ZigbeeDevice<M, D> {
+impl<R: RadioDriver, D: DelayNs + Clone> ZigbeeDevice<R, D> {
     fn own_nwk_addr(&self) -> ShortAddress {
         ShortAddress(self.nlme.nib().network_address())
     }
