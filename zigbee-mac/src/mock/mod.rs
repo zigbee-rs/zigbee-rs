@@ -160,6 +160,20 @@ impl MockRadio {
         self.with_state(|s| s.tx.clone())
     }
 
+    /// How many beacon requests were transmitted, one per channel an active
+    /// scan covers.
+    pub fn beacon_requests(&self) -> usize {
+        self.transmissions()
+            .iter()
+            .filter(|(psdu, _)| {
+                psdu.read_with::<Frame<'_>>(&mut 0, FooterMode::None)
+                    .is_ok_and(|frame| {
+                        matches!(frame.content, FrameContent::Command(Command::BeaconRequest))
+                    })
+            })
+            .count()
+    }
+
     /// All transmitted data frames, decoded.
     pub fn data_frames(&self) -> Vec<SentFrame> {
         self.transmissions()

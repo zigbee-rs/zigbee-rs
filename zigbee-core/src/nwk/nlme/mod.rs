@@ -3248,6 +3248,11 @@ mod tests {
             result,
             Err(NetworkError::MacError(MacError::NoData))
         ));
+        assert_eq!(
+            radio.transmissions().len(),
+            3 * (usize::from(A_MAX_FRAME_RETRIES) + 1),
+            "all three polls went out, each exhausting its frame retries"
+        );
     }
 
     #[test]
@@ -3377,6 +3382,15 @@ mod tests {
 
         // the scan found no beacon of the remembered network
         assert_eq!(confirm.status, NlmeJoinStatus::NotPermitted);
+        assert_eq!(
+            radio.beacon_requests(),
+            1,
+            "the one requested channel was scanned"
+        );
+        assert!(
+            radio.configs().iter().any(|config| config.channel == 20),
+            "nothing but the scan tunes the radio away from the nib's channel"
+        );
     }
 
     #[test]
@@ -3463,13 +3477,17 @@ mod tests {
     fn rejoin_without_scan_channels_keeps_the_remembered_parent_failure() {
         // 7.5.6.4
         let radio = MockRadio::silent();
-        // no scan_network expectation: a call here would panic the mock
 
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
 
         let confirm = block_on(nlme.join(rejoin_request(0xDEAD)));
         assert_eq!(confirm.status, NlmeJoinStatus::MacError);
+        assert_eq!(
+            radio.beacon_requests(),
+            0,
+            "a rejoin without scan channels must not scan"
+        );
     }
 
     #[test]
@@ -3487,7 +3505,6 @@ mod tests {
             frame_pending: true,
         });
         let radio = MockRadio::with_outcomes(&outcomes);
-        // no scan_network expectation: a call here would panic the mock
 
         let (_guard, nlme) = make_nlme(radio.clone());
         seed_joined_nib(&nlme);
@@ -3509,6 +3526,11 @@ mod tests {
         assert_eq!(confirm.status, NlmeJoinStatus::Success);
         assert_eq!(confirm.channel, 20);
         assert_eq!(nlme.parent_short_address().unwrap(), ShortAddress(0x2222));
+        assert_eq!(
+            radio.beacon_requests(),
+            0,
+            "the discovered router is retried without a scan"
+        );
         // beacon data of the discovery is not retained after the rejoin
         let table = nlme.nib().neighbor_table();
         assert!(table.iter().all(|n| n.extended_pan_id == IeeeAddress(0)));
