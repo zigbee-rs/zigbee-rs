@@ -49,6 +49,10 @@ const ASSOCIATE_POLL_RETRIES: u8 = 5;
 
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
+/// The largest `ScanDuration` a scan may be asked for. See IEEE 802.15.4-2003
+/// 7.1.11.1, where the value is an exponent and the range is 0 to 14.
+pub const MAX_SCAN_DURATION: u8 = 14;
+
 /// `esp-radio` [`Mlme`] implementation
 ///
 /// The radio is a single shared resource: the inner state is held behind an
@@ -454,8 +458,10 @@ fn copy_data_payload(received: ReceivedFrame, buf: &mut [u8]) -> Option<(usize, 
 }
 
 fn calculate_scan_duration_max_us(duration: u8) -> u32 {
-    // we assume a symbol period of 16us (QPSK, 2.4Ghz)
-    16 * A_BASE_SUPER_FRAME_DURATION * (2 * (duration as u32) + 1)
+    // 7.1.11.1: aBaseSuperframeDuration * (2^n + 1) symbols, 16us each, with
+    // the exponent capped at its documented range so the shift cannot overflow
+    let superframes = (1u32 << duration.min(MAX_SCAN_DURATION)) + 1;
+    16 * A_BASE_SUPER_FRAME_DURATION * superframes
 }
 
 impl EspMlmeInner<'_> {
