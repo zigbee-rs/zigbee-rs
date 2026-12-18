@@ -437,7 +437,7 @@ impl<R: RadioDriver> Mlme<R> {
         loop {
             {
                 let mut state = self.queued_lock().await?;
-                if let Some(received) = state.try_recv_data(buf)? {
+                if let Some(received) = state.try_recv_data(buf, frame::AddressFilter::accepts)? {
                     return Ok(received);
                 }
             }
@@ -623,9 +623,7 @@ impl<R: RadioDriver> State<R> {
         let found = self
             .recv_matching(timeout_us, |decoded, lqi| {
                 // an indirect response is never a broadcast
-                if frame::is_broadcast_destination(decoded.header.destination)
-                    || !filter.accepts(decoded.header.destination)
-                {
+                if !filter.accepts_unicast(decoded.header.destination) {
                     return None;
                 }
                 frame::copy_data_payload(&decoded.content, decoded.payload, lqi, buf)
@@ -635,7 +633,11 @@ impl<R: RadioDriver> State<R> {
         Ok(found.and(out))
     }
 
-    fn try_recv_data(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
+    fn try_recv_data(
+        &mut self,
+        buf: &mut [u8],
+        accepts: impl Fn(&frame::AddressFilter, Option<Address>) -> bool,
+    ) -> Result<Option<(usize, u8)>, MacError> {
         let mut psdu = [0u8; frame::MAX_PHY_PACKET_SIZE];
         let filter = self.address_filter();
         while let Some(meta) = self.radio.try_receive(&mut psdu).map_err(Self::radio_err)? {
@@ -643,7 +645,7 @@ impl<R: RadioDriver> State<R> {
             else {
                 continue;
             };
-            if !filter.accepts(decoded.header.destination) {
+            if !accepts(&filter, decoded.header.destination) {
                 continue;
             }
             if let Some(data) =
@@ -856,6 +858,15 @@ impl<R: RadioDriver> State<R> {
         coord_address: Address,
         buf: &mut [u8],
     ) -> Result<(usize, u8), MacError> {
+        // frames sent directly or after an earlier poll's window are already queued
+        while let Some((len, lqi)) =
+            self.try_recv_data(buf, frame::AddressFilter::accepts_unicast)?
+        {
+            if len > 0 {
+                defmt_or_log::trace!("[MLME-POLL] rx queued data len={}", len);
+                return Ok((len, lqi));
+            }
+        }
         self.apply(self.listening());
         let result = self.poll_listening(coord_address, buf).await;
         self.apply(self.config);
@@ -1080,6 +1091,26 @@ mod tests {
             !radio.config().rx_on_when_idle,
             "a failed handshake must not leave the receiver on"
         );
+    }
+
+    #[test]
+    fn a_poll_delivers_a_frame_already_queued_without_polling() {
+        // a listening device's parent sends directly, frame pending stays clear
+        let radio = MockRadio::acking();
+        let mlme = Mlme::new(radio.clone());
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
+        radio.queue_data_frame(
+            COORD,
+            Address::Short(PAN, MacShortAddress(0xffff)),
+            b"link status",
+        );
+        radio.queue_data_frame(COORD, Address::Short(PAN, MacShortAddress(US)), b"key");
+
+        let mut buf = [0u8; 64];
+        let (len, _) = block_on(mlme.poll_data(COORD, &mut buf)).expect("the poll should deliver");
+
+        assert_eq!(&buf[..len], b"key");
+        assert!(radio.transmissions().is_empty(), "no data request needed");
     }
 
     #[test]

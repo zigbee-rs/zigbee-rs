@@ -88,6 +88,10 @@ impl AddressFilter {
             Address::Extended(_, ExtendedAddress(address)) => address == self.ieee_address,
         }
     }
+
+    pub(crate) fn accepts_unicast(&self, destination: Option<Address>) -> bool {
+        !is_broadcast_destination(destination) && self.accepts(destination)
+    }
 }
 
 pub(crate) fn beacon_request(seq: u8) -> ([u8; 10], usize) {
