@@ -15,6 +15,9 @@ pub(crate) const APSC_MAX_FRAME_RETRIES: u8 = 3;
 /// `0.05 * (2 * nwkcMaxDepth) + 0.1 s` at a maximum depth of 15.
 pub(crate) const APSC_ACK_WAIT_DURATION_MS: u32 = 1600;
 
+// BDB 6.8: a sleepy device awaiting an acknowledgement polls at its fast rate
+pub(crate) const ACK_POLL_INTERVAL_MS: u32 = APSC_ACK_WAIT_DURATION_MS / 4;
+
 /// Entries kept for duplicate rejection (2.2.8.4.2); the spec requires at
 /// least `apscMinDuplicateRejectionTableSize` = 1.
 pub(crate) const APS_DUPLICATE_REJECTION_TABLE_SIZE: usize = 8;
