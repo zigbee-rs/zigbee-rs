@@ -752,7 +752,10 @@ impl<R: RadioDriver> State<R> {
         capabilities: CapabilityInformation,
     ) -> Result<AssociationResponse, MacError> {
         // 7.3.1.1
-        let source = Address::Extended(PanId::broadcast(), ExtendedAddress(self.radio.ieee_address()));
+        let source = Address::Extended(
+            PanId::broadcast(),
+            ExtendedAddress(self.radio.ieee_address()),
+        );
         let timeout_us = u64::from(A_RESPONSE_WAIT_TIME) * 16;
 
         // listen for a direct answer first, then poll for indirect delivery
@@ -932,7 +935,10 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
 
         let mut receive = pin!(mlme.receive(&mut buf));
-        assert!(receive.as_mut().poll(&mut cx).is_pending(), "no frame queued");
+        assert!(
+            receive.as_mut().poll(&mut cx).is_pending(),
+            "no frame queued"
+        );
 
         let mut transmit = pin!(mlme.transmit_data(COORD, &[1, 2, 3]));
         assert!(
@@ -1022,8 +1028,15 @@ mod tests {
             "each of the {ASSOCIATE_REQUEST_RETRIES} rounds exhausts its frame retries"
         );
         let handshake = radio.configs()[1];
-        assert_eq!(handshake.channel, 13, "the handshake runs on the given channel");
-        assert_eq!(handshake.pan_id, Some(PAN.0), "and filters on the parent's PAN");
+        assert_eq!(
+            handshake.channel, 13,
+            "the handshake runs on the given channel"
+        );
+        assert_eq!(
+            handshake.pan_id,
+            Some(PAN.0),
+            "and filters on the parent's PAN"
+        );
         assert!(handshake.rx_on_when_idle, "with the receiver on");
         assert!(
             !radio.config().rx_on_when_idle,
@@ -1042,7 +1055,10 @@ mod tests {
         let _ = block_on(mlme.poll_data(COORD, &mut buf));
 
         let configs = radio.configs();
-        assert!(configs[configs.len() - 2].rx_on_when_idle, "listens for the response");
+        assert!(
+            configs[configs.len() - 2].rx_on_when_idle,
+            "listens for the response"
+        );
         assert_eq!(radio.config(), standing);
     }
 
@@ -1117,7 +1133,11 @@ mod tests {
 
         let applied = radio.configs().len();
         block_on(mlme.configure(MacConfig::rx_on_when_idle(true)));
-        assert_eq!(radio.configs().len(), applied, "an unchanged config is not reapplied");
+        assert_eq!(
+            radio.configs().len(),
+            applied,
+            "an unchanged config is not reapplied"
+        );
     }
 
     #[test]

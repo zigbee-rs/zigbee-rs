@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use std::vec::Vec;
 
 use core::future::pending;
+use core::future::poll_fn;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
-use core::future::poll_fn;
 use core::task::Poll;
 use std::time::Duration;
 use std::time::Instant;

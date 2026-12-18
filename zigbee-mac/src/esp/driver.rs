@@ -177,7 +177,6 @@ impl RadioDriver for Ieee802154Driver<'_> {
         self.ieee_address.0
     }
 
-
     fn configure(&mut self, config: &RadioConfig) {
         self.config.channel = config.channel;
         self.config.pan_id = config.pan_id;
