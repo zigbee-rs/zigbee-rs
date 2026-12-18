@@ -234,6 +234,8 @@ pub enum MacError {
     #[cfg(feature = "esp")]
     #[error("radio lock wait queue full (too many concurrent MAC operations)")]
     RadioLockQueueFull,
+    #[error("frame too long for the radio")]
+    FrameTooLong,
 }
 
 impl From<byte::Error> for MacError {
