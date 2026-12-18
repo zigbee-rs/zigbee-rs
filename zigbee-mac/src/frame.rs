@@ -13,6 +13,7 @@ use ieee802154::mac::command::Command;
 use ieee802154::mac::security::SecurityContext;
 
 use crate::mlme::A_BASE_SUPER_FRAME_DURATION;
+use crate::mlme::MAX_SCAN_DURATION;
 use crate::mlme::MacError;
 use crate::mlme::PanDescriptor;
 
@@ -233,7 +234,9 @@ pub(crate) fn pan_descriptor(
 }
 
 pub(crate) fn scan_duration_max_us(duration: u8) -> u32 {
-    16 * A_BASE_SUPER_FRAME_DURATION * (2 * (duration as u32) + 1)
+    // 7.1.11.1: aBaseSuperframeDuration * (2^n + 1) symbols, 16us each
+    let superframes = (1u32 << duration.min(MAX_SCAN_DURATION)) + 1;
+    16 * A_BASE_SUPER_FRAME_DURATION * superframes
 }
 
 #[cfg(test)]
@@ -267,6 +270,31 @@ mod tests {
         assert!(!is_broadcast(Address::Short(PAN, ShortAddress(0xfff7))));
         assert!(!is_broadcast(Address::Extended(PAN, EXT)));
         assert!(!is_broadcast_destination(None));
+    }
+
+    #[test]
+    fn a_scan_window_is_exponential_in_its_duration() {
+        // 7.1.11.1: aBaseSuperframeDuration * (2^n + 1) symbols of 16us, where
+        // the exponent is what makes the range stop at 14
+        assert_eq!(
+            scan_duration_max_us(0),
+            16 * A_BASE_SUPER_FRAME_DURATION * 2
+        );
+        assert_eq!(
+            scan_duration_max_us(1),
+            16 * A_BASE_SUPER_FRAME_DURATION * 3
+        );
+        assert_eq!(scan_duration_max_us(3), 138_240, "9 superframes");
+        assert_eq!(scan_duration_max_us(5), 506_880, "33 superframes");
+        assert_eq!(
+            scan_duration_max_us(MAX_SCAN_DURATION),
+            16 * A_BASE_SUPER_FRAME_DURATION * (16_384 + 1)
+        );
+        assert_eq!(
+            scan_duration_max_us(u8::MAX),
+            scan_duration_max_us(MAX_SCAN_DURATION),
+            "a duration past the range must not shift out of a u32"
+        );
     }
 
     #[test]
@@ -426,19 +454,6 @@ mod tests {
         assert_eq!(
             copy_data_payload(&FrameContent::Data, b"abcdef", 1, &mut buf),
             Some((2, 1))
-        );
-    }
-
-    #[test]
-    fn scan_duration_grows_as_2n_plus_1_superframes() {
-        assert_eq!(scan_duration_max_us(0), 16 * A_BASE_SUPER_FRAME_DURATION);
-        assert_eq!(
-            scan_duration_max_us(1),
-            16 * A_BASE_SUPER_FRAME_DURATION * 3
-        );
-        assert_eq!(
-            scan_duration_max_us(3),
-            16 * A_BASE_SUPER_FRAME_DURATION * 7
         );
     }
 }

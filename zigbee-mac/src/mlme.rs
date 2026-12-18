@@ -46,6 +46,10 @@ pub const A_BASE_SUPER_FRAME_DURATION: u32 = A_BASE_SLOT_DURATION * A_NUM_SUPER_
 /// aResponseWaitTime = 32 * aBaseSuperframeDuration = 32 * 960 = 30720 symbols.
 pub const A_RESPONSE_WAIT_TIME: u32 = 32 * A_BASE_SUPER_FRAME_DURATION;
 
+/// The largest `ScanDuration` a scan may be asked for. See IEEE 802.15.4-2003
+/// 7.1.11.1, where the value is an exponent and the range is 0 to 14.
+pub const MAX_SCAN_DURATION: u8 = 14;
+
 /// The maximum number of retries allowed after a transmission failure (i.e. a
 /// missing acknowledgment). See IEEE 802.15.4-2003 7.4.2 (aMaxFrameRetries).
 pub const A_MAX_FRAME_RETRIES: u8 = 3;
@@ -711,7 +715,7 @@ impl<R: RadioDriver> State<R> {
         channels: Range<u8>,
         duration: u8,
     ) -> Result<ScanResult, MacError> {
-        if !matches!(scan_type, ScanType::Active) {
+        if !matches!(scan_type, ScanType::Active) || duration > MAX_SCAN_DURATION {
             return Err(MacError::InvalidScanParams);
         }
 
