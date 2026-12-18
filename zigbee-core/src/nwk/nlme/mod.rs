@@ -1055,12 +1055,8 @@ where
                     response.network_address,
                     response.status
                 );
-                if response.status == u8::from(AssociationStatus::Successful) {
-                    // 3.4.7.3.1: the parent may hand out a different address
-                    // than the one the device rejoined with
-                    self.nib()
-                        .update_network_address(|value| *value = response.network_address.0);
-                }
+                // the address the parent hands out (3.4.7.3.1) is stored by
+                // the rejoin itself, once the radio filters on it
                 self.rejoin_response.signal(response);
             }
             // link management (3.4.8, 3.4.13)
@@ -1544,18 +1540,10 @@ where
                             });
                             self.forget_discovered_networks();
 
-                            // IEEE 802.15.4 7.3.1.1.2
-                            if self
-                                .mac
-                                .configure(MacConfig::rx_on_when_idle(
-                                    request.capability_information.receiver_on_when_idle(),
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return fail(NlmeJoinStatus::MacError);
-                            }
-
+                            // the radio needs no second configure: the
+                            // association applied the announced capability
+                            // itself, so nothing can fail between the nib
+                            // holding this network and the confirm
                             return NlmeJoinConfirm {
                                 status: NlmeJoinStatus::Success,
                                 network_address: assigned_addr,
@@ -1771,8 +1759,9 @@ where
         request: &NlmeJoinRequest,
         channel: u8,
     ) -> NlmeJoinConfirm {
-        // the receive path stored the assigned address; the hardware filter has
-        // to follow it
+        // the parent may hand out an address other than the one the device
+        // rejoined with (3.4.7.3.1): the hardware filter takes it before the
+        // nib does, so a failed configure leaves both on the old one
         if self
             .mac
             .configure(MacConfig {
@@ -1784,6 +1773,8 @@ where
         {
             return Self::join_failure(NlmeJoinStatus::MacError);
         }
+        self.nib()
+            .update_network_address(|value| *value = response.network_address.0);
         self.forget_discovered_networks();
         // 3.2.2.13.3: nwkExtendedPANId names the network we are on again. a
         // rejoin request may carry the wildcard 0, which must not erase the
@@ -2673,9 +2664,10 @@ mod tests {
     }
 
     #[test]
-    fn rejoin_response_from_receive_path_applies_address_and_signals() {
+    fn a_rejoin_response_from_the_receive_path_only_signals() {
         // a concurrent receive loop may retrieve the response instead of the
-        // rejoin procedure's own poll
+        // rejoin procedure's own poll; the address it carries belongs to the
+        // rejoin, which applies it only once the radio filters on it
         let (_guard, nlme) = make_nlme(MockRadio::acking());
         seed_joined_nib(&nlme);
 
@@ -2687,7 +2679,11 @@ mod tests {
             }),
         ));
 
-        assert_eq!(nlme.nib().network_address(), 0x5678);
+        assert_eq!(
+            nlme.nib().network_address(),
+            0x1234,
+            "the seeded address stands until the rejoin confirms"
+        );
         block_on(nlme.rejoin_response.wait());
     }
 

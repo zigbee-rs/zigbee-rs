@@ -755,7 +755,9 @@ impl<R: RadioDriver> State<R> {
             pan_id: Some(dest.pan_id().0),
             short_address: None,
             promiscuous: false,
-            ..self.config
+            // 7.3.1.1.2: the capability the request announces takes effect
+            // with the association that announced it
+            rx_on_when_idle: capabilities.idle_receive,
         };
         self.apply(self.listening());
 
@@ -949,6 +951,16 @@ mod tests {
     const COORD: Address = Address::Short(PAN, MacShortAddress(0x0000));
     const US: u16 = 0x1234;
 
+    fn capabilities(idle_receive: bool) -> CapabilityInformation {
+        CapabilityInformation {
+            full_function_device: false,
+            mains_power: false,
+            idle_receive,
+            frame_protection: false,
+            allocate_address: true,
+        }
+    }
+
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         let mut future = pin!(future);
         let mut cx = Context::from_waker(Waker::noop());
@@ -1043,14 +1055,7 @@ mod tests {
         // 7.5.3.1
         let radio = MockRadio::silent();
         let mlme = Mlme::new(radio.clone());
-        let capabilities = CapabilityInformation {
-            full_function_device: false,
-            mains_power: false,
-            idle_receive: false,
-            frame_protection: false,
-            allocate_address: true,
-        };
-        let error = block_on(mlme.associate(13, COORD, capabilities)).unwrap_err();
+        let error = block_on(mlme.associate(13, COORD, capabilities(false))).unwrap_err();
 
         assert!(matches!(error, MacError::NoData), "got {error:?}");
         let attempts =
@@ -1208,6 +1213,33 @@ mod tests {
     }
 
     #[test]
+    fn an_association_applies_the_announced_idle_receive() {
+        // 7.3.1.1.2: no second configure stands between the association and
+        // the caller's confirm
+        let radio = MockRadio::acking();
+        let mlme = Mlme::new(radio.clone());
+        radio.queue_association_response(
+            COORD,
+            ExtendedAddress(MOCK_IEEE_ADDRESS),
+            US,
+            AssociationStatus::Successful,
+        );
+
+        let response = block_on(mlme.associate(13, COORD, capabilities(true))).unwrap();
+
+        assert_eq!(response.association_address, ShortAddress(US));
+        assert!(
+            radio.config().rx_on_when_idle,
+            "an rx-on device keeps listening once associated"
+        );
+        assert_eq!(
+            radio.config().short_address,
+            Some(US),
+            "and filters on the address it was assigned"
+        );
+    }
+
+    #[test]
     fn an_association_response_for_another_device_is_ignored() {
         // 7.5.6.2; the mock radio has no address filter, and neither need a
         // real one
@@ -1221,17 +1253,7 @@ mod tests {
         );
 
         let mut cx = Context::from_waker(Waker::noop());
-        let mut associate = pin!(mlme.associate(
-            15,
-            COORD,
-            CapabilityInformation {
-                full_function_device: false,
-                mains_power: false,
-                idle_receive: false,
-                frame_protection: false,
-                allocate_address: true,
-            },
-        ));
+        let mut associate = pin!(mlme.associate(15, COORD, capabilities(false)));
         assert!(
             associate.as_mut().poll(&mut cx).is_pending(),
             "a response naming another device must not complete the association"
