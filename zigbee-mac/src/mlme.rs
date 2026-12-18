@@ -418,17 +418,21 @@ impl<R: RadioDriver> Mlme<R> {
     async fn lock(&self) -> Result<FairMutexGuard<'_, State<R>>, MacError> {
         select! {
             () = self.wait_ms(RADIO_LOCK_TIMEOUT_MS) => Err(MacError::RadioLockTimeout),
-            guard = self.state.lock() => guard.map_err(|_| {
-                defmt_or_log::warn!("[MAC] radio lock queue full");
-                MacError::RadioLockQueueFull
-            }),
+            guard = self.queued_lock() => guard,
         }
+    }
+
+    async fn queued_lock(&self) -> Result<FairMutexGuard<'_, State<R>>, MacError> {
+        self.state.lock().await.map_err(|_| {
+            defmt_or_log::warn!("[MAC] radio lock queue full");
+            MacError::RadioLockQueueFull
+        })
     }
 
     async fn receive_data(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
         loop {
             {
-                let mut state = self.lock().await?;
+                let mut state = self.queued_lock().await?;
                 if let Some(received) = state.try_recv_data(buf)? {
                     return Ok(received);
                 }
@@ -489,7 +493,8 @@ impl<R: RadioDriver> Mlme<R> {
         self.lock().await?.poll_data(coord_address, buf).await
     }
 
-    /// Waits for the next data frame addressed to this device.
+    /// Waits for the next data frame addressed to this device, however long
+    /// another operation holds the radio.
     pub async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
         let (len, lqi) = self.receive_data(buf).await?;
         defmt_or_log::trace!("[MLME] rx data, len={}", len);
