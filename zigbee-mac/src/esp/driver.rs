@@ -9,6 +9,8 @@ use esp_radio::ieee802154::Ieee802154Error;
 use esp_radio::ieee802154::ReceivedFrame;
 use zigbee_types::select;
 
+use crate::frame::FCS_LEN;
+use crate::frame::MAX_PHY_PACKET_SIZE;
 use crate::mlme::MacError;
 
 // Outcome of a transmission, reported by the radio's tx-done / tx-failed
@@ -141,13 +143,23 @@ impl<'a> Ieee802154Driver<'a> {
         TX_SIGNAL.signal(TxEvent::Failed);
     }
 
+    /// Takes the PSDU without its frame check sequence — the radio computes
+    /// the CRC-16 and overwrites the two bytes appended here (7.2.1.8).
+    ///
     /// For an acknowledgment-requested frame tx-done fires only once the ACK is
     /// received, so [`Self::last_tx_acked`] is valid on `Ok`. Returns
     /// [`MacError::TxFailed`] on no-ACK, CCA-busy or a coex abort.
-    pub async fn transmit(&mut self, frame: &[u8]) -> Result<(), MacError> {
+    pub async fn transmit(&mut self, psdu: &[u8]) -> Result<(), MacError> {
+        let end = psdu.len() + FCS_LEN;
+        if end > MAX_PHY_PACKET_SIZE {
+            return Err(MacError::FrameTooLong);
+        }
+        let mut frame = [0u8; MAX_PHY_PACKET_SIZE];
+        frame[..psdu.len()].copy_from_slice(psdu);
+
         let _awake = WakeLock::new();
         TX_SIGNAL.reset();
-        self.driver.transmit_raw(frame, true)?;
+        self.driver.transmit_raw(&frame[..end], true)?;
         // bound the wait: a lost interrupt would otherwise block here forever
         // while holding the radio lock, wedging the whole stack
         select! {

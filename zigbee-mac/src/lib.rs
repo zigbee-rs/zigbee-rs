@@ -7,6 +7,8 @@ extern crate alloc;
 #[cfg(feature = "esp")]
 pub mod esp;
 
+mod frame;
+
 pub mod mlme;
 
 pub use ieee802154::mac::Address;

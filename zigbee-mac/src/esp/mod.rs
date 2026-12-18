@@ -1,7 +1,6 @@
 use alloc::vec::Vec;
 use core::pin::pin;
 
-use byte::BytesExt;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Timer;
 use esp_radio::ieee802154::Config;
@@ -10,19 +9,15 @@ use esp_radio::ieee802154::Ieee802154;
 use esp_radio::ieee802154::ReceivedFrame;
 use ieee802154::mac::Address;
 use ieee802154::mac::FrameContent;
-use ieee802154::mac::FrameType;
-use ieee802154::mac::FrameVersion;
-use ieee802154::mac::Header;
 use ieee802154::mac::PanId;
 use ieee802154::mac::command::CapabilityInformation;
 use ieee802154::mac::command::Command;
-use ieee802154::mac::security::SecurityContext;
 use zigbee_types::select;
 
 use crate::esp::driver::Ieee802154Driver;
 use crate::esp::fair_mutex::FairMutex;
 use crate::esp::fair_mutex::FairMutexGuard;
-use crate::mlme::A_BASE_SUPER_FRAME_DURATION;
+use crate::frame;
 use crate::mlme::A_MAX_FRAME_RESPONSE_TIME;
 use crate::mlme::A_MAX_FRAME_RETRIES;
 use crate::mlme::A_RESPONSE_WAIT_TIME;
@@ -49,10 +44,6 @@ const ASSOCIATE_POLL_RETRIES: u8 = 5;
 
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
-/// The largest `ScanDuration` a scan may be asked for. See IEEE 802.15.4-2003
-/// 7.1.11.1, where the value is an exponent and the range is 0 to 14.
-pub const MAX_SCAN_DURATION: u8 = 14;
-
 /// `esp-radio` [`Mlme`] implementation
 ///
 /// The radio is a single shared resource: the inner state is held behind an
@@ -70,7 +61,7 @@ impl<'a> EspMlme<'a> {
         // numbers each reboot, which a parent's duplicate filter drops as stale
         let inner = EspMlmeInner {
             driver: Ieee802154Driver::new(ieee802154, config),
-            seq_number: (esp_hal::rng::Rng::new().random() & 0xff) as u8,
+            seq: frame::SeqNumber::new((esp_hal::rng::Rng::new().random() & 0xff) as u8),
         };
         let ieee_address = inner.driver.ieee_address().0;
         Self {
@@ -114,15 +105,10 @@ impl<'a> EspMlme<'a> {
 
 struct EspMlmeInner<'a> {
     driver: Ieee802154Driver<'a>,
-    seq_number: u8,
+    seq: frame::SeqNumber,
 }
 
 impl EspMlmeInner<'_> {
-    fn sequence_number(&mut self) -> u8 {
-        self.seq_number = self.seq_number.wrapping_add(1);
-        self.seq_number
-    }
-
     // retransmits up to aMaxFrameRetries times if unacknowledged (IEEE 802.15.4
     // 7.5.6.4); returns MacError::NoAck if every attempt goes unacknowledged
     async fn transmit_acked(&mut self, frame: &[u8]) -> Result<(), MacError> {
@@ -166,16 +152,17 @@ impl EspMlmeInner<'_> {
 
     fn try_drain(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
         while let Some(result) = self.poll_frame() {
-            if let Some(received) = copy_data_payload(result?, buf) {
+            let received = result?;
+            if let Some(received) = frame::copy_data_payload(
+                &received.frame.content,
+                &received.frame.payload,
+                received.lqi,
+                buf,
+            ) {
                 return Ok(Some(received));
             }
         }
         Ok(None)
-    }
-
-    fn beacon_request_frame(&mut self) -> [u8; 10] {
-        let seq_number = self.sequence_number();
-        [0x3, 0x8, seq_number, 0xff, 0xff, 0xff, 0xff, 0x7, 0x0, 0x0]
     }
 
     async fn scan_channel_active(
@@ -190,8 +177,8 @@ impl EspMlmeInner<'_> {
         });
         self.driver.start_receive();
 
-        let frame = self.beacon_request_frame();
-        if let Err(e) = self.driver.transmit(&frame).await {
+        let (request, len) = frame::beacon_request(self.seq.next());
+        if let Err(e) = self.driver.transmit(&request[..len]).await {
             defmt_or_log::error!(
                 "[MLME-SCAN]: error transmitting beacon: {:?}",
                 defmt_or_log::Debug2Format(&e)
@@ -203,7 +190,7 @@ impl EspMlmeInner<'_> {
             channel
         );
 
-        let delay_us: u64 = calculate_scan_duration_max_us(duration).into();
+        let delay_us: u64 = frame::scan_duration_max_us(duration).into();
         defmt_or_log::debug!("[MLME-SCAN] waiting for response for {}us", delay_us);
 
         let mut pds = Vec::new();
@@ -213,7 +200,7 @@ impl EspMlmeInner<'_> {
             select! {
                 () = deadline.as_mut() => break,
                 frame = self.next_frame() => {
-                    if let Some(pd) = frame.ok().and_then(|frame| self.parse_beacon(frame)) {
+                    if let Some(pd) = frame.ok().as_ref().and_then(Self::parse_beacon) {
                         pds.push(pd);
                     }
                 },
@@ -223,97 +210,21 @@ impl EspMlmeInner<'_> {
         Ok(Some(pds))
     }
 
-    fn parse_beacon(&self, received: ReceivedFrame) -> Option<PanDescriptor> {
-        match received {
-            ReceivedFrame {
-                frame:
-                    Frame {
-                        header:
-                            hdr @ Header {
-                                source: Some(source),
-                                ..
-                            },
-                        content: FrameContent::Beacon(beacon_content),
-                        payload,
-                        ..
-                    },
-                channel,
-                lqi,
-                ..
-            } => {
-                defmt_or_log::debug!("[MLME-SCAN] received beacon frame on channel {}", channel);
-
-                let zigbee_beacon = match payload.read_with(&mut 0, ()) {
-                    Ok(zb) => zb,
-                    Err(e) => {
-                        defmt_or_log::warn!(
-                            "[MLME-SCAN] failed to parse zigbee beacon: {:?}",
-                            defmt_or_log::Debug2Format(&e)
-                        );
-                        return None;
-                    }
-                };
-
-                Some(PanDescriptor {
-                    channel,
-                    coord_addr_mode: match source {
-                        Address::Short(_, _) => 0x2,
-                        Address::Extended(_, _) => 0x3,
-                    },
-                    coord_pan_id: source.pan_id().0.into(),
-                    coord_address: source,
-                    superframe_spec: beacon_content.superframe_spec,
-                    link_quality: lqi,
-                    security_use: hdr.has_security(),
-                    zigbee_beacon,
-                })
-            }
-            other => {
-                defmt_or_log::debug!(
-                    "[MLME-SCAN] received non-beacon frame: {:?}",
-                    defmt_or_log::Debug2Format(&other)
-                );
-                None
-            }
-        }
-    }
-
-    // MAC data request command frame (IEEE 802.15.4 7.3.4). returns the buffer
-    // and on-air length (written bytes + 2 for the FCS the radio appends); the
-    // source address mode varies (extended before a short address is assigned,
-    // short after) so the length is not fixed — caller must transmit exactly
-    // &buf[..len], not the whole fixed-size array
-    fn data_request_frame(&mut self, dest: Address) -> Result<([u8; 20], usize), MacError> {
-        let seq = self.sequence_number();
-        let source = match self.driver.short_address() {
-            Some(short) => Address::Short(dest.pan_id(), ieee802154::mac::ShortAddress(short)),
-            None => Address::Extended(dest.pan_id(), self.driver.ieee_address()),
+    fn parse_beacon(received: &ReceivedFrame) -> Option<PanDescriptor> {
+        let Frame {
+            header,
+            content: FrameContent::Beacon(beacon),
+            payload,
+            ..
+        } = &received.frame
+        else {
+            defmt_or_log::debug!(
+                "[MLME-SCAN] received non-beacon frame: {:?}",
+                defmt_or_log::Debug2Format(&received.frame.header.frame_type)
+            );
+            return None;
         };
-        let frame_header = Header {
-            frame_type: FrameType::MacCommand,
-            frame_pending: false,
-            ack_request: true,
-            pan_id_compress: true,
-            seq_no_suppress: false,
-            ie_present: false,
-            version: FrameVersion::Ieee802154_2003,
-            seq,
-            destination: Some(dest),
-            source: Some(source),
-            auxiliary_security_header: None,
-        };
-        let frame_content = FrameContent::Command(Command::DataRequest);
-
-        let mut buf = [0u8; 20];
-        let offset = &mut 0;
-        buf.write_with(
-            offset,
-            frame_header,
-            &Some(&mut SecurityContext::no_security()),
-        )?;
-        buf.write_with(offset, frame_content, ())?;
-
-        Ok((buf, *offset + 2))
+        frame::pan_descriptor(header, beacon, payload, received.channel, received.lqi)
     }
 
     // listens up to timeout_us for a MAC association response, draining and
@@ -366,13 +277,15 @@ impl EspMlmeInner<'_> {
     fn take_unicast_data(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
         while let Some(result) = self.poll_frame() {
             let received = result?;
-            if matches!(
-                received.frame.header.destination,
-                Some(Address::Short(_, ieee802154::mac::ShortAddress(d))) if d >= 0xfff8
-            ) {
+            if frame::is_broadcast_destination(received.frame.header.destination) {
                 continue;
             }
-            if let Some(data) = copy_data_payload(received, buf) {
+            if let Some(data) = frame::copy_data_payload(
+                &received.frame.content,
+                &received.frame.payload,
+                received.lqi,
+                buf,
+            ) {
                 return Ok(Some(data));
             }
         }
@@ -401,67 +314,6 @@ impl EspMlmeInner<'_> {
             result = receive => result,
         }
     }
-
-    fn association_request_frame(
-        &mut self,
-        dest: Address,
-        src: Option<Address>,
-        capabilities: CapabilityInformation,
-    ) -> Result<[u8; 21], MacError> {
-        let seq = self.sequence_number();
-        let frame_header = Header {
-            frame_type: FrameType::MacCommand,
-            frame_pending: false,
-            ack_request: true,
-            pan_id_compress: false,
-            seq_no_suppress: false,
-            ie_present: false,
-            version: FrameVersion::Ieee802154_2003,
-            seq,
-            destination: Some(dest),
-            source: src,
-            auxiliary_security_header: None,
-        };
-        let frame_content = FrameContent::Command(Command::AssociationRequest(capabilities));
-
-        let mut buf = [0u8; 21];
-        let offset = &mut 0;
-        buf.write_with(
-            offset,
-            frame_header,
-            &Some(&mut SecurityContext::no_security()),
-        )?;
-        buf.write_with(offset, frame_content, ())?;
-
-        Ok(buf)
-    }
-}
-
-// non-data frames (commands, beacons, acks) yield None
-fn copy_data_payload(received: ReceivedFrame, buf: &mut [u8]) -> Option<(usize, u8)> {
-    let ReceivedFrame {
-        frame:
-            Frame {
-                content: FrameContent::Data,
-                payload,
-                ..
-            },
-        lqi,
-        ..
-    } = received
-    else {
-        return None;
-    };
-    let len = payload.len().min(buf.len());
-    buf[..len].copy_from_slice(&payload[..len]);
-    Some((len, lqi))
-}
-
-fn calculate_scan_duration_max_us(duration: u8) -> u32 {
-    // 7.1.11.1: aBaseSuperframeDuration * (2^n + 1) symbols, 16us each, with
-    // the exponent capped at its documented range so the shift cannot overflow
-    let superframes = (1u32 << duration.min(MAX_SCAN_DURATION)) + 1;
-    16 * A_BASE_SUPER_FRAME_DURATION * superframes
 }
 
 impl EspMlmeInner<'_> {
@@ -553,8 +405,9 @@ impl EspMlmeInner<'_> {
         // queued
         let mut response = None;
         'association: for _ in 0..ASSOCIATE_REQUEST_RETRIES {
-            let frame = self.association_request_frame(dest, Some(src), capabilities)?;
-            match self.transmit_acked(&frame).await {
+            let (request, len) =
+                frame::association_request(self.seq.next(), dest, Some(src), capabilities)?;
+            match self.transmit_acked(&request[..len]).await {
                 Ok(()) => {}
                 Err(MacError::NoAck) => {
                     defmt_or_log::debug!("[MLME-ASSOCIATE] request not acked, retrying");
@@ -574,7 +427,15 @@ impl EspMlmeInner<'_> {
             }
 
             for _ in 0..ASSOCIATE_POLL_RETRIES {
-                let (data_req, len) = self.data_request_frame(dest)?;
+                let (data_req, len) = frame::data_request(
+                    self.seq.next(),
+                    dest,
+                    frame::source_address(
+                        dest.pan_id(),
+                        self.driver.short_address(),
+                        self.driver.ieee_address(),
+                    ),
+                )?;
                 match self.transmit_acked(&data_req[..len]).await {
                     Ok(()) | Err(MacError::NoAck) => {}
                     Err(e) => return Err(e),
@@ -630,7 +491,15 @@ impl EspMlmeInner<'_> {
         coord_address: Address,
         buf: &mut [u8],
     ) -> Result<(usize, u8), MacError> {
-        let (data_req, len) = self.data_request_frame(coord_address)?;
+        let (data_req, len) = frame::data_request(
+            self.seq.next(),
+            coord_address,
+            frame::source_address(
+                coord_address.pan_id(),
+                self.driver.short_address(),
+                self.driver.ieee_address(),
+            ),
+        )?;
         self.transmit_acked(&data_req[..len]).await?;
         // frame pending clear in the ack means no data (IEEE 802.15.4 7.5.6.3)
         if self.driver.last_ack_frame_pending() != Some(true) {
@@ -651,63 +520,32 @@ impl EspMlmeInner<'_> {
     }
 
     async fn transmit_data(&mut self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
-        let seq = self.sequence_number();
-
         // NWK broadcast addresses (0xfff8-0xffff) map to the MAC broadcast
         // address 0xffff, which is never acknowledged (IEEE 802.15.4 7.2.1.1.2)
-        let is_broadcast = matches!(dest, Address::Short(_, sa) if sa.0 >= 0xfff8);
+        let is_broadcast = frame::is_broadcast(dest);
         let dest = if is_broadcast {
-            Address::Short(dest.pan_id(), ieee802154::mac::ShortAddress(0xffff))
+            frame::broadcast_destination(dest)
         } else {
             dest
         };
+        let source = frame::source_address(
+            dest.pan_id(),
+            self.driver.short_address(),
+            self.driver.ieee_address(),
+        );
 
-        let source = Some(match self.driver.short_address() {
-            Some(short) => Address::Short(dest.pan_id(), ieee802154::mac::ShortAddress(short)),
-            None => Address::Extended(dest.pan_id(), self.driver.ieee_address()),
-        });
-
-        let frame_header = Header {
-            frame_type: FrameType::Data,
-            frame_pending: false,
-            ack_request: !is_broadcast,
-            pan_id_compress: source.is_some(),
-            seq_no_suppress: false,
-            ie_present: false,
-            version: FrameVersion::Ieee802154_2003,
-            seq,
-            destination: Some(dest),
-            source,
-            auxiliary_security_header: None,
-        };
-
-        let mut frame_buf = [0u8; 127];
-        let offset = &mut 0;
-        frame_buf.write_with(
-            offset,
-            frame_header,
-            &Some(&mut SecurityContext::no_security()),
-        )?;
-        let hdr_len = *offset;
-        if payload.len() > frame_buf.len() - hdr_len - 2 {
-            return Err(MacError::FrameTooLong);
-        }
-        let payload_len = payload.len();
-        frame_buf[hdr_len..hdr_len + payload_len].copy_from_slice(payload);
-        // 2-byte FCS placeholder (IEEE 802.15.4 7.2.1.8) — the hardware
-        // computes the actual CRC-16 over the frame and overwrites these
-        // bytes during transmission
-        let total_len = hdr_len + payload_len + 2;
+        let mut psdu = [0u8; frame::MAX_PHY_PACKET_SIZE];
+        let len = frame::data(self.seq.next(), dest, Some(source), payload, &mut psdu)?;
 
         // retransmit unicasts per 7.5.6.4: a single CCA-busy or lost ack must
         // not drop a ZDO/APS response — the coordinator treats the silence as
         // an interview failure
         if is_broadcast {
-            self.driver.transmit(&frame_buf[..total_len]).await?;
+            self.driver.transmit(&psdu[..len]).await?;
         } else {
-            self.transmit_acked(&frame_buf[..total_len]).await?;
+            self.transmit_acked(&psdu[..len]).await?;
         }
-        defmt_or_log::trace!("[MLME] tx data, len={}", total_len);
+        defmt_or_log::trace!("[MLME] tx data, len={}", len);
 
         Ok(())
     }

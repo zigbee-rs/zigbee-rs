@@ -17,6 +17,10 @@ pub const A_BASE_SLOT_DURATION: u32 = 60;
 pub const A_NUM_SUPER_FRAME_SLOTS: u32 = 16;
 pub const A_BASE_SUPER_FRAME_DURATION: u32 = A_BASE_SLOT_DURATION * A_NUM_SUPER_FRAME_SLOTS;
 
+/// The largest `ScanDuration` a scan may be asked for. See IEEE 802.15.4-2003
+/// 7.1.11.1, where the value is an exponent and the range is 0 to 14.
+pub const MAX_SCAN_DURATION: u8 = 14;
+
 /// The maximum time, in symbols, a device shall wait for a response command
 /// to be available following a request command. See IEEE 802.15.4-2003 7.4.2.
 /// aResponseWaitTime = 32 * aBaseSuperframeDuration = 32 * 960 = 30720 symbols.
