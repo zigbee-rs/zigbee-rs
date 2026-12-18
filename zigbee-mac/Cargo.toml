@@ -21,7 +21,6 @@ defmt-or-log = { version = "0.2.3", default-features = false }
 ieee802154 = "0.6.1"
 thiserror = { version = "2.0.6", default-features = false }
 byte = "0.2.7"
-# only for the `mock` feature, to pick the std implementation on the host
 embedded-hal-async = "1.0"
 critical-section = "1.2"
 
