@@ -12,6 +12,8 @@ const MAX_APS_GROUP_TABLE: usize = 2; // TODO
 const MAX_APS_MAX_WINDOW_SIZE: usize = 2; // TODO
 const MAX_APS_DEVICE_KEY_PAIR_SET: usize = 2; // TODO
 
+// only runtime state is persisted; retired storage keys, never to be reused:
+// 3, 6-12
 construct_ib! {
     /// 2.2.7.2 - AIB (APS Information Base Attributes)
     #[ids = AibId]
@@ -24,14 +26,11 @@ construct_ib! {
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 6]
         #[setter = update_designated_coordinator]
         designated_coordinator: bool = false,
         #[table = channel_mask_list_mut]
-        #[storage_key = 7]
         #[setter = update_channel_mask_list]
-        channel_mask_list: StorageVec<IeeeAddress, MAX_APS_CHANNEL_MASK_LIST>,
-        #[storage_key = 3]
+        channel_mask_list: StorageVec<u32, MAX_APS_CHANNEL_MASK_LIST>,
         #[setter = update_use_extended_pan_id]
         use_extended_pan_id: IeeeAddress,
         #[table = group_table_mut]
@@ -39,17 +38,14 @@ construct_ib! {
         #[setter = update_group_table]
         group_table: StorageVec<ApsGroup, MAX_APS_GROUP_TABLE>,
         #[cell = atomic]
-        #[storage_key = 8]
         #[setter = update_non_member_radius]
         non_member_radius: u8 = 0x02,
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 9]
         #[setter = update_use_insecure_join]
         use_insecure_join: bool = false,
         #[cell = atomic]
-        #[storage_key = 10]
         #[setter = update_interframe_delay]
         interframe_delay: u8,
         #[cell = atomic]
@@ -62,7 +58,6 @@ construct_ib! {
         #[setter = update_channel_timer]
         channel_timer: u8 = 0x00,
         #[table = max_window_size_mut]
-        #[storage_key = 11]
         #[setter = update_max_window_size]
         max_window_size: StorageVec<ApsWindowSize, MAX_APS_MAX_WINDOW_SIZE>,
         #[cell = atomic]
@@ -77,7 +72,6 @@ construct_ib! {
         #[setter = update_trust_center_address]
         trust_center_address: IeeeAddress = IeeeAddress(0xffff_ffff_ffff_ffff),
         #[cell = atomic]
-        #[storage_key = 12]
         #[setter = update_security_timeout_period]
         security_timeout_period: u16 = 0x00,
         // TODO: trust_center_policies attribute
