@@ -120,6 +120,8 @@ pub fn link_cost_from_lqi(lqi: u8) -> u8 {
     }
 }
 
+// only runtime state is persisted; retired storage keys, never to be reused:
+// 7, 9-18, 20-22, 24, 27-32, 34-38
 construct_ib! {
     /// Network Information Base.
     ///
@@ -132,23 +134,18 @@ construct_ib! {
         #[setter = update_sequence_number]
         sequence_number: u8, // random value, read only
         #[cell = atomic]
-        #[storage_key = 9]
         #[setter = update_passive_ack_timeout]
         passive_ack_timeout: u32, // stack profile
         #[cell = atomic]
-        #[storage_key = 10]
         #[setter = update_max_broadcast_retries]
         max_broadcast_retries: u8 = 0x03,
         #[cell = atomic]
-        #[storage_key = 11]
         #[setter = update_max_children]
         max_children: u8, // stack profile
         #[cell = atomic]
-        #[storage_key = 12]
         #[setter = update_max_depth]
         max_depth: u8, // stack profile, read only
         #[cell = atomic]
-        #[storage_key = 13]
         #[setter = update_max_routers]
         max_routers: u8, // stack profile
         #[table = neighbor_table_mut]
@@ -156,11 +153,9 @@ construct_ib! {
         #[setter = update_neighbor_table]
         neighbor_table: StorageVec<NwkNeighbor, MAX_NEIGBOUR_TABLE>,
         #[cell = atomic]
-        #[storage_key = 14]
         #[setter = update_network_broadcast_delivery_time]
         network_broadcast_delivery_time: u32, // stack profile
         #[cell = atomic]
-        #[storage_key = 15]
         #[setter = update_report_constant_cost]
         report_constant_cost: u8 = 0x00, // 0x00 - 0x01
         #[setter = update_route_table]
@@ -168,20 +163,16 @@ construct_ib! {
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 16]
         #[setter = update_sym_link]
         sym_link: bool = false, // bool
-        #[storage_key = 7]
         #[setter = update_capability_information]
         capability_information: CapabilityInformation = CapabilityInformation(0x00), // read only
         #[cell = atomic]
-        #[storage_key = 17]
         #[setter = update_addr_alloc]
         addr_alloc: u8 = 0x0, // 0x00 - 0x02
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 18]
         #[setter = update_use_tree_routing]
         use_tree_routing: bool = true,
         #[cell = atomic]
@@ -189,7 +180,6 @@ construct_ib! {
         #[setter = update_manager_addr]
         manager_addr: u16 = 0x0000, // <= 0xfff7
         #[cell = atomic]
-        #[storage_key = 20]
         #[setter = update_max_source_route]
         max_source_route: u8 = 0x0c,
         #[cell = atomic]
@@ -197,7 +187,6 @@ construct_ib! {
         #[setter = update_update_id]
         update_id: u8 = 0x00,
         #[cell = atomic]
-        #[storage_key = 21]
         #[setter = update_transaction_persistence_time]
         transaction_persistence_time: u16 = 0x01f4,
         #[cell = atomic]
@@ -205,7 +194,6 @@ construct_ib! {
         #[setter = update_network_address]
         network_address: u16 = 0xffff, //  <= 0xfff7
         #[cell = atomic]
-        #[storage_key = 22]
         #[setter = update_stack_profile]
         stack_profile: u8, // <= 0x0f
         #[setter = update_broadcast_transaction_table]
@@ -220,7 +208,6 @@ construct_ib! {
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 24]
         #[setter = update_use_multicast]
         use_multicast: bool = true,
         #[setter = update_route_record_table]
@@ -236,11 +223,9 @@ construct_ib! {
         #[setter = update_concentrator_radius]
         concentrator_radius: u8 = 0x00,
         #[cell = atomic]
-        #[storage_key = 27]
         #[setter = update_concentrator_discovery_time]
         concentrator_discovery_time: u8 = 0x00,
         // nib security attributes
-        #[storage_key = 28]
         #[setter = update_security_level]
         security_level: SecurityLevel = SecurityLevel::EncMic32,
         #[table = security_material_set_mut]
@@ -268,22 +253,18 @@ construct_ib! {
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 29]
         #[setter = update_all_fresh]
         all_fresh: bool = true,
 
         #[cell = atomic]
-        #[storage_key = 30]
         #[setter = update_link_status_period]
         link_status_period: u8 = 0x0f,
         #[cell = atomic]
-        #[storage_key = 31]
         #[setter = update_router_age_limit]
         router_age_limit: u8 = 0x03,
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 32]
         #[setter = update_unique_addr]
         unique_addr: bool = true,
         #[table = address_map_mut]
@@ -293,7 +274,6 @@ construct_ib! {
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 34]
         #[setter = update_time_stamp]
         time_stamp: bool = false,
         #[cell = atomic]
@@ -306,22 +286,18 @@ construct_ib! {
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 35]
         #[setter = update_leave_request_allowed]
         leave_request_allowed: bool = true,
         #[cell = atomic]
-        #[storage_key = 36]
         #[setter = update_parent_information]
         parent_information: u8 = 0x00,
         #[cell = atomic]
-        #[storage_key = 37]
         #[setter = update_end_device_timeout_default]
         end_device_timeout_default: u8 = 0x08,
         // storage key 39 is retired: it held the negotiated end-device timeout
         #[cell = atomic]
         #[ctx = ()]
         #[ctx_write = ()]
-        #[storage_key = 38]
         #[setter = update_leave_request_without_rejoin_allowed]
         leave_request_without_rejoin_allowed: bool = true,
         #[setter = update_ieee_address]

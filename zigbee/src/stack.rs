@@ -85,12 +85,13 @@ where
         let device = ZigbeeDevice::new(config.zdo(), Nlme::new(mlme, delay.clone()));
         let bdb = BaseDeviceBehavior::new(config.zdo());
         bdb.set_tc_link_key_exchange(config.device().tc_link_key_exchange);
-        let timeout = u8::from(config.timing().end_device_timeout);
         let nib = nib::get_ref();
-        // skip an unchanged value, which would only cost a flash write per boot
-        if nib.end_device_timeout_default() != timeout {
-            nib.update_end_device_timeout_default(|value| *value = timeout);
-        }
+        let timeout = u8::from(config.timing().end_device_timeout);
+        nib.update_end_device_timeout_default(|value| *value = timeout);
+        // a resumed network is rejoined with this capability too, announcing
+        // a changed one to the parent (3.4.6.3)
+        let capability = config.device().capability_information;
+        nib.update_capability_information(|value| *value = capability);
         Self {
             device,
             delay,
