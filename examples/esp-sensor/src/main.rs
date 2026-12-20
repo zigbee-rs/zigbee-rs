@@ -228,15 +228,14 @@ async fn stack_task(stack: &'static Stack) {
     esp_hal::system::software_reset();
 }
 
-/// Counts the Identify state down once a second (ZCL 3.5.2.2.1); a real device
-/// would blink an LED here.
+/// Counts the Identify state down once a second (ZCL 3.5.2.2.1), sleeping
+/// while not identifying; a real device would blink an LED here.
 #[embassy_executor::task]
 async fn identify_task() {
     loop {
+        IDENTIFY.wait_identifying().await;
         Timer::after_secs(1).await;
-        if IDENTIFY.is_identifying() {
-            println!("Identifying ({}s remaining)", IDENTIFY.tick(1));
-        }
+        println!("Identifying ({}s remaining)", IDENTIFY.tick(1));
     }
 }
 
