@@ -68,6 +68,7 @@ use super::types::DstAddrMode;
 use super::types::SrcAddrMode;
 use super::types::SrcEndpoint;
 use super::types::TxOptions;
+use crate::aps::ACK_POLL_INTERVAL_MS;
 use crate::aps::APS_DUPLICATE_REJECTION_TABLE_SIZE;
 use crate::aps::APS_MAX_PENDING_ACKS;
 use crate::aps::APSC_ACK_WAIT_DURATION_MS;
@@ -636,13 +637,7 @@ impl Apsme {
                 result = Err(e);
                 break;
             }
-            if with_timeout(
-                self.pending_acks[slot].acked.wait(),
-                delay.delay_ms(APSC_ACK_WAIT_DURATION_MS),
-            )
-            .await
-            .is_some()
-            {
+            if self.wait_for_ack(nlme, slot, delay).await {
                 result = Ok(());
                 break;
             }
@@ -655,6 +650,30 @@ impl Apsme {
 
         self.release_ack_slot(slot);
         result
+    }
+
+    async fn wait_for_ack<R: RadioDriver, D: DelayNs + Clone>(
+        &self,
+        nlme: &Nlme<R, D>,
+        slot: usize,
+        delay: &mut impl DelayNs,
+    ) -> bool {
+        let mut waited_ms = 0;
+        while waited_ms < APSC_ACK_WAIT_DURATION_MS {
+            let slice_ms = ACK_POLL_INTERVAL_MS.min(APSC_ACK_WAIT_DURATION_MS - waited_ms);
+            if with_timeout(
+                self.pending_acks[slot].acked.wait(),
+                delay.delay_ms(slice_ms),
+            )
+            .await
+            .is_some()
+            {
+                return true;
+            }
+            nlme.request_poll();
+            waited_ms += slice_ms;
+        }
+        false
     }
 
     /// Reserve a slot for an outstanding acknowledged transmission.
@@ -1543,6 +1562,28 @@ mod receive_path_tests {
         );
         assert_eq!(set[0].key_seq_number, ACTIVE_KEY_SEQ);
         assert_eq!(set[0].key, ByteArray(ACTIVE_KEY));
+    }
+
+    #[test]
+    fn an_awaited_ack_asks_the_receive_loop_to_poll() {
+        // BDB 6.8: a sleepy device only receives the ack by polling
+        let _guard = TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let nlme = setup();
+        let apsme = Apsme::new(0xAB);
+        let slot = apsme
+            .claim_ack_slot(AckKey {
+                destination: TC_SHORT,
+                dst_endpoint: 1,
+                cluster_id: 0x0402,
+                counter: 1,
+            })
+            .expect("a free slot");
+
+        assert!(!block_on(apsme.wait_for_ack(&nlme, slot, &mut NoDelay)));
+        // resolves only once a poll was requested
+        block_on(nlme.wait_poll_request());
     }
 
     // closing the hole above must not close the one command that legitimately

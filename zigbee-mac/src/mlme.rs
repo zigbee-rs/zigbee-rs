@@ -129,6 +129,19 @@ pub struct AssociationResponse {
     pub status: AssociationStatus,
 }
 
+/// A data frame an MLME-POLL retrieved from the coordinator (7.1.16.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PolledData {
+    /// Payload bytes written into the caller's buffer.
+    pub len: usize,
+    /// Link quality of the frame (7.4.1.8).
+    pub lqi: u8,
+    /// The coordinator holds more data for this device, to be retrieved by
+    /// another poll (7.2.1.1.3).
+    pub frame_pending: bool,
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -437,8 +450,8 @@ impl<R: RadioDriver> Mlme<R> {
         loop {
             {
                 let mut state = self.queued_lock().await?;
-                if let Some(received) = state.try_recv_data(buf, frame::AddressFilter::accepts)? {
-                    return Ok(received);
+                if let Some(data) = state.try_recv_data(buf, frame::AddressFilter::accepts)? {
+                    return Ok((data.len, data.lqi));
                 }
             }
             self.rx.wait().await;
@@ -493,7 +506,7 @@ impl<R: RadioDriver> Mlme<R> {
         &self,
         coord_address: Address,
         buf: &mut [u8],
-    ) -> Result<(usize, u8), MacError> {
+    ) -> Result<PolledData, MacError> {
         self.lock().await?.poll_data(coord_address, buf).await
     }
 
@@ -617,7 +630,7 @@ impl<R: RadioDriver> State<R> {
         &mut self,
         timeout_us: u64,
         buf: &mut [u8],
-    ) -> Result<Option<(usize, u8)>, MacError> {
+    ) -> Result<Option<PolledData>, MacError> {
         let mut out = None;
         let filter = self.address_filter();
         let found = self
@@ -626,8 +639,15 @@ impl<R: RadioDriver> State<R> {
                 if !filter.accepts_unicast(decoded.header.destination) {
                     return None;
                 }
-                frame::copy_data_payload(&decoded.content, decoded.payload, lqi, buf)
-                    .map(|data| out = Some(data))
+                frame::copy_data_payload(&decoded.content, decoded.payload, lqi, buf).map(
+                    |(len, lqi)| {
+                        out = Some(PolledData {
+                            len,
+                            lqi,
+                            frame_pending: decoded.header.frame_pending,
+                        });
+                    },
+                )
             })
             .await?;
         Ok(found.and(out))
@@ -637,7 +657,7 @@ impl<R: RadioDriver> State<R> {
         &mut self,
         buf: &mut [u8],
         accepts: impl Fn(&frame::AddressFilter, Option<Address>) -> bool,
-    ) -> Result<Option<(usize, u8)>, MacError> {
+    ) -> Result<Option<PolledData>, MacError> {
         let mut psdu = [0u8; frame::MAX_PHY_PACKET_SIZE];
         let filter = self.address_filter();
         while let Some(meta) = self.radio.try_receive(&mut psdu).map_err(Self::radio_err)? {
@@ -648,10 +668,14 @@ impl<R: RadioDriver> State<R> {
             if !accepts(&filter, decoded.header.destination) {
                 continue;
             }
-            if let Some(data) =
+            if let Some((len, lqi)) =
                 frame::copy_data_payload(&decoded.content, decoded.payload, meta.lqi, buf)
             {
-                return Ok(Some(data));
+                return Ok(Some(PolledData {
+                    len,
+                    lqi,
+                    frame_pending: decoded.header.frame_pending,
+                }));
             }
         }
         Ok(None)
@@ -857,14 +881,12 @@ impl<R: RadioDriver> State<R> {
         &mut self,
         coord_address: Address,
         buf: &mut [u8],
-    ) -> Result<(usize, u8), MacError> {
+    ) -> Result<PolledData, MacError> {
         // frames sent directly or after an earlier poll's window are already queued
-        while let Some((len, lqi)) =
-            self.try_recv_data(buf, frame::AddressFilter::accepts_unicast)?
-        {
-            if len > 0 {
-                defmt_or_log::trace!("[MLME-POLL] rx queued data len={}", len);
-                return Ok((len, lqi));
+        while let Some(data) = self.try_recv_data(buf, frame::AddressFilter::accepts_unicast)? {
+            if data.len > 0 {
+                defmt_or_log::trace!("[MLME-POLL] rx queued data len={}", data.len);
+                return Ok(data);
             }
         }
         self.apply(self.listening());
@@ -877,7 +899,7 @@ impl<R: RadioDriver> State<R> {
         &mut self,
         coord_address: Address,
         buf: &mut [u8],
-    ) -> Result<(usize, u8), MacError> {
+    ) -> Result<PolledData, MacError> {
         let source = self.source_address(coord_address.pan_id());
         let (poll, written) = frame::data_request(self.seq.next(), coord_address, source)?;
 
@@ -889,13 +911,17 @@ impl<R: RadioDriver> State<R> {
 
         let timeout_us = u64::from(A_MAX_FRAME_RESPONSE_TIME) * 16;
         match self.recv_indirect_data(timeout_us, buf).await? {
-            None | Some((0, _)) => {
+            None | Some(PolledData { len: 0, .. }) => {
                 defmt_or_log::trace!("[MLME-POLL] no data");
                 Err(MacError::NoData)
             }
-            Some((len, lqi)) => {
-                defmt_or_log::trace!("[MLME-POLL] rx data len={}", len);
-                Ok((len, lqi))
+            Some(data) => {
+                defmt_or_log::trace!(
+                    "[MLME-POLL] rx data len={} pending={}",
+                    data.len,
+                    data.frame_pending
+                );
+                Ok(data)
             }
         }
     }
@@ -1107,7 +1133,8 @@ mod tests {
         radio.queue_data_frame(COORD, Address::Short(PAN, MacShortAddress(US)), b"key");
 
         let mut buf = [0u8; 64];
-        let (len, _) = block_on(mlme.poll_data(COORD, &mut buf)).expect("the poll should deliver");
+        let PolledData { len, .. } =
+            block_on(mlme.poll_data(COORD, &mut buf)).expect("the poll should deliver");
 
         assert_eq!(&buf[..len], b"key");
         assert!(radio.transmissions().is_empty(), "no data request needed");
@@ -1148,7 +1175,8 @@ mod tests {
         radio.queue_data_frame(COORD, us, b"held for us");
 
         let mut buf = [0u8; 64];
-        let (len, _) = block_on(mlme.poll_data(COORD, &mut buf)).expect("the poll should deliver");
+        let PolledData { len, .. } =
+            block_on(mlme.poll_data(COORD, &mut buf)).expect("the poll should deliver");
 
         assert_eq!(&buf[..len], b"held for us");
     }
@@ -1174,9 +1202,27 @@ mod tests {
         );
 
         let mut buf = [0u8; 64];
-        let (len, _) = block_on(mlme.poll_data(COORD, &mut buf)).expect("the poll should deliver");
+        let PolledData { len, .. } =
+            block_on(mlme.poll_data(COORD, &mut buf)).expect("the poll should deliver");
 
         assert_eq!(&buf[..len], b"the payload");
+    }
+
+    #[test]
+    fn a_poll_reports_data_the_coordinator_still_holds() {
+        // 7.2.1.1.3
+        let radio = MockRadio::acking();
+        let mlme = Mlme::new(radio.clone());
+        block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
+        let us = Address::Short(PAN, MacShortAddress(US));
+        radio.queue_data_frame_with_more_pending(COORD, us, b"first");
+        radio.queue_data_frame(COORD, us, b"last");
+
+        let mut buf = [0u8; 64];
+        let first = block_on(mlme.poll_data(COORD, &mut buf)).expect("the first frame");
+        assert!(first.frame_pending, "the first frame announces the last");
+        let last = block_on(mlme.poll_data(COORD, &mut buf)).expect("the last frame");
+        assert!(!last.frame_pending);
     }
 
     #[test]
