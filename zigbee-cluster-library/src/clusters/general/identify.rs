@@ -4,13 +4,18 @@
 //!
 //! Lets a commissioning tool ask a device to make itself physically
 //! identifiable for a number of seconds. [`IdentifyServer`] owns the
-//! countdown; the application decides what identifying looks like by polling
-//! [`IdentifyServer::is_identifying`].
+//! countdown; the application decides what identifying looks like by checking
+//! [`IdentifyServer::is_identifying`] or awaiting
+//! [`IdentifyServer::wait_identifying`].
 
+use core::future::poll_fn;
 use core::sync::atomic::AtomicU16;
 use core::sync::atomic::Ordering;
+use core::task::Poll;
+use core::task::Waker;
 
 use byte::BytesExt;
+use spin::Mutex;
 use zigbee_core::zdo::ClusterReply;
 use zigbee_core::zdo::ClusterRequest;
 use zigbee_core::zdo::ClusterRequestHandler;
@@ -76,10 +81,11 @@ const CLUSTER_RESPONSE_FRAME_CONTROL: u8 = 0x19;
 /// Identify cluster server.
 ///
 /// The countdown is not automatic: call [`IdentifyServer::tick`] once a
-/// second.
+/// second while identifying.
 #[derive(Debug, Default)]
 pub struct IdentifyServer {
     identify_time: AtomicU16,
+    waker: Mutex<Option<Waker>>,
 }
 
 #[cfg(feature = "defmt")]
@@ -98,6 +104,7 @@ impl IdentifyServer {
     pub const fn new() -> Self {
         Self {
             identify_time: AtomicU16::new(0),
+            waker: Mutex::new(None),
         }
     }
 
@@ -109,11 +116,30 @@ impl IdentifyServer {
     /// Enter (or leave, with `0`) the identify state for `seconds`.
     pub fn set_identify_time(&self, seconds: u16) {
         self.identify_time.store(seconds, Ordering::Relaxed);
+        if let Some(waker) = self.waker.lock().take() {
+            waker.wake();
+        }
     }
 
     /// Whether the device should currently be making itself identifiable.
     pub fn is_identifying(&self) -> bool {
         self.identify_time() != 0
+    }
+
+    /// Resolve once the device is identifying; at once if it already is.
+    ///
+    /// Only one task may wait at a time: a second waiter displaces the first.
+    pub async fn wait_identifying(&self) {
+        poll_fn(|cx| {
+            // registered before the check so a concurrent start is not missed
+            *self.waker.lock() = Some(cx.waker().clone());
+            if self.is_identifying() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     /// Advance the countdown by `seconds`, saturating at zero, and report the
@@ -227,6 +253,9 @@ impl ClusterRequestHandler for IdentifyServer {
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
+    use core::task::Context;
+
     use super::*;
     use crate::frame::GeneralCommand;
     use crate::types::data_types::UnsignedN;
@@ -341,6 +370,17 @@ mod tests {
         assert!(!server.is_identifying());
         // already at zero, stays there
         assert_eq!(server.tick(1), 0);
+    }
+
+    #[test]
+    fn wait_identifying_resolves_once_identifying() {
+        let server = IdentifyServer::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut wait = pin!(server.wait_identifying());
+
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        server.set_identify_time(5);
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]
