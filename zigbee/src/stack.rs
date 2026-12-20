@@ -1,6 +1,7 @@
 //! The runtime object an application spawns its tasks against.
 
 use core::future::Future;
+use core::ops::Range;
 use core::pin::pin;
 use core::task::Poll;
 use core::task::ready;
@@ -8,6 +9,8 @@ use core::task::ready;
 use embedded_hal_async::delay::DelayNs;
 use zigbee_base_device_behavior::BaseDeviceBehavior;
 use zigbee_base_device_behavior::types::BdbCommissioningStatus;
+use zigbee_core::LogicalType;
+use zigbee_core::aps::aib;
 use zigbee_core::nwk::frame::command::network_status::NetworkStatusCode;
 use zigbee_core::nwk::nib;
 use zigbee_core::nwk::nlme::KeepaliveMethod;
@@ -85,13 +88,7 @@ where
         let device = ZigbeeDevice::new(config.zdo(), Nlme::new(mlme, delay.clone()));
         let bdb = BaseDeviceBehavior::new(config.zdo());
         bdb.set_tc_link_key_exchange(config.device().tc_link_key_exchange);
-        let nib = nib::get_ref();
-        let timeout = u8::from(config.timing().end_device_timeout);
-        nib.update_end_device_timeout_default(|value| *value = timeout);
-        // a resumed network is rejoined with this capability too, announcing
-        // a changed one to the parent (3.4.6.3)
-        let capability = config.device().capability_information;
-        nib.update_capability_information(|value| *value = capability);
+        apply_config_to_ibs(&config);
         Self {
             device,
             delay,
@@ -179,6 +176,35 @@ const fn rejoin_may_succeed_later(status: NlmeJoinStatus) -> bool {
         | NlmeJoinStatus::InvalidRequest
         | NlmeJoinStatus::PanAccessDenied => false,
     }
+}
+
+fn apply_config_to_ibs(config: &StackConfig<'_>) {
+    let nib = nib::get_ref();
+    let timeout = u8::from(config.timing().end_device_timeout);
+    nib.update_end_device_timeout_default(|value| *value = timeout);
+    // a resumed network is rejoined with this capability too, announcing a
+    // changed one to the parent (3.4.6.3)
+    let capability = config.device().capability_information;
+    nib.update_capability_information(|value| *value = capability);
+
+    let aib = aib::get_ref();
+    let network = config.network();
+    aib.update_use_extended_pan_id(|value| *value = network.extended_pan_id);
+    let channel_mask = channel_mask(&network.channels);
+    aib.update_channel_mask_list(|list| {
+        list.clear();
+        let _ = list.push(channel_mask);
+    });
+    let coordinator = matches!(config.device().logical_type, LogicalType::Coordinator);
+    aib.update_designated_coordinator(|value| *value = coordinator);
+}
+
+// an IEEE 802.15.4 channel page 0 mask: one bit per channel
+fn channel_mask(channels: &Range<u8>) -> u32 {
+    channels
+        .clone()
+        .filter(|&channel| channel < 27)
+        .fold(0, |mask, channel| mask | 1 << channel)
 }
 
 // the radio link failed rather than the network refusing the device
@@ -765,6 +791,74 @@ mod tests {
         assert!(rejoin_may_succeed_later(NlmeJoinStatus::PanAtCapacity));
         assert!(!rejoin_may_succeed_later(NlmeJoinStatus::PanAccessDenied));
         assert!(!rejoin_may_succeed_later(NlmeJoinStatus::InvalidRequest));
+    }
+
+    #[test]
+    fn the_configuration_sets_the_attributes_it_owns() {
+        use zigbee_core::CurrentPowerMode;
+        use zigbee_core::CurrentPowerSourceLevel;
+        use zigbee_core::PowerSource;
+        use zigbee_core::apl::descriptors::DeviceDescriptors;
+        use zigbee_core::apl::descriptors::node_descriptor::NodeDescriptor;
+        use zigbee_core::apl::descriptors::node_power_descriptor::NodePowerDescriptor;
+        use zigbee_core::apl::descriptors::node_power_descriptor::PowerSources;
+        use zigbee_core::nwk::frame::command::end_device_timeout_request::EndDeviceTimeout;
+        use zigbee_core::nwk::nib::CapabilityInformation;
+        use zigbee_core::zdo::config::DiscoveryType;
+        use zigbee_types::IeeeAddress;
+
+        use crate::DeviceConfig;
+        use crate::NetworkConfig;
+        use crate::TimingConfig;
+
+        nib::init();
+        aib::init();
+        // every value differs from the attribute's default, so a missing write
+        // shows
+        let config = StackConfig::new(
+            NetworkConfig {
+                extended_pan_id: IeeeAddress(NETWORK),
+                channels: 15..21,
+                scan_duration: 3,
+            },
+            DeviceConfig {
+                logical_type: LogicalType::Coordinator,
+                capability_information: CapabilityInformation(0x8e),
+                discovery_type: DiscoveryType::IEEE,
+                tc_link_key_exchange: true,
+            },
+            TimingConfig {
+                poll_interval_ms: 1_000,
+                end_device_timeout: EndDeviceTimeout::Minutes2,
+            },
+            DeviceDescriptors {
+                node: NodeDescriptor::default(),
+                power: NodePowerDescriptor {
+                    current_power_mode: CurrentPowerMode::Synchronized,
+                    available_power_sources: PowerSources::new(&[PowerSource::ConstantMainPower]),
+                    current_power_source: PowerSource::ConstantMainPower,
+                    current_power_source_level: CurrentPowerSourceLevel::Full,
+                },
+                endpoints: &[],
+            },
+        );
+
+        apply_config_to_ibs(&config);
+
+        let nib = nib::get_ref();
+        assert_eq!(*nib.capability_information(), CapabilityInformation(0x8e));
+        assert_eq!(
+            nib.end_device_timeout_default(),
+            u8::from(EndDeviceTimeout::Minutes2)
+        );
+        let aib = aib::get_ref();
+        assert_eq!(*aib.use_extended_pan_id(), IeeeAddress(NETWORK));
+        assert_eq!(
+            aib.channel_mask_list().as_slice(),
+            &[0x001f_8000],
+            "channels 15 to 20"
+        );
+        assert!(aib.designated_coordinator());
     }
 
     // must outlast a coordinator reboot

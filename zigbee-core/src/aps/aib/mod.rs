@@ -30,7 +30,7 @@ construct_ib! {
         designated_coordinator: bool = false,
         #[table = channel_mask_list_mut]
         #[setter = update_channel_mask_list]
-        channel_mask_list: StorageVec<IeeeAddress, MAX_APS_CHANNEL_MASK_LIST>,
+        channel_mask_list: StorageVec<u32, MAX_APS_CHANNEL_MASK_LIST>,
         #[setter = update_use_extended_pan_id]
         use_extended_pan_id: IeeeAddress,
         #[table = group_table_mut]

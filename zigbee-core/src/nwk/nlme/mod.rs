@@ -85,6 +85,7 @@ use crate::nwk::nib::NWK_BROADCAST_ADDRESS_MIN;
 use crate::nwk::nib::NWK_BROADCAST_ALL;
 use crate::nwk::nib::NWK_COORDINATOR_ADDRESS;
 use crate::nwk::nib::NWK_UNASSIGNED_ADDRESS;
+use crate::nwk::nib::NWKC_PROTOCOL_VERSION;
 use crate::nwk::nib::Nib;
 use crate::nwk::nib::NwkNeighbor;
 use crate::nwk::nib::link_cost_from_lqi;
@@ -282,7 +283,7 @@ where
         let nib = self.nib();
         let frame_control = NwkFrameControl(0)
             .set_frame_type(NwkFrameType::Data)
-            .set_protocol_version(2)
+            .set_protocol_version(NWKC_PROTOCOL_VERSION)
             .set_discover_route(DiscoverRoute::Suppress)
             .set_security_flag(secure);
 
@@ -291,7 +292,8 @@ where
             frame_control,
             destination,
             source: ShortAddress(nib.network_address()),
-            radius: 30,
+            // 3.6.2.1
+            radius: nib.max_depth().saturating_mul(2),
             sequence_number: seq,
             destination_ieee: None,
             source_ieee: None,
@@ -332,7 +334,7 @@ where
         let destination_ieee = self.neighbor_ieee_address(destination);
         let frame_control = NwkFrameControl(0)
             .set_frame_type(NwkFrameType::NwkCommand)
-            .set_protocol_version(2)
+            .set_protocol_version(NWKC_PROTOCOL_VERSION)
             .set_discover_route(DiscoverRoute::Suppress)
             .set_security_flag(secure)
             .set_destination_ieee_flag(destination_ieee.is_some())

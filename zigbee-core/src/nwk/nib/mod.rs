@@ -68,7 +68,7 @@ pub mod relationship {
 const NWKC_COORDINATOR_CAPABLE: bool = true;
 const NWKC_DEFAULT_SECURITY_LEVEL: u8 = 0x00; // defined in stack profile
 const NWKC_MIN_HEADER_OVERHEAD: u8 = 0x08;
-const NWKC_PROTOCOL_VERSION: u8 = 0x02;
+pub(crate) const NWKC_PROTOCOL_VERSION: u8 = 0x02;
 const NWKC_WAIT_BEFORE_VALIDATION: u32 = 0x9c40;
 const NWKC_ROUTE_DISCOVERY_TIME: u32 = 0x4c4b4;
 const NWKC_MAX_BROADCAST_JITTER: u32 = 0x7d0;
@@ -144,7 +144,7 @@ construct_ib! {
         max_children: u8, // stack profile
         #[cell = atomic]
         #[setter = update_max_depth]
-        max_depth: u8, // stack profile, read only
+        max_depth: u8 = 0x0f, // zigbee pro stack profile, read only
         #[cell = atomic]
         #[setter = update_max_routers]
         max_routers: u8, // stack profile
@@ -195,7 +195,7 @@ construct_ib! {
         network_address: u16 = 0xffff, //  <= 0xfff7
         #[cell = atomic]
         #[setter = update_stack_profile]
-        stack_profile: u8, // <= 0x0f
+        stack_profile: u8 = 0x02, // zigbee pro
         #[setter = update_broadcast_transaction_table]
         broadcast_transaction_table: StorageVec<TransactionRecord, MAX_BROADCAST_TRANSACTION_TABLE>,
         #[table = group_idtable_mut]
