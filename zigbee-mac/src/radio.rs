@@ -37,6 +37,22 @@ pub struct RxMeta {
     pub lqi: u8,
 }
 
+/// Link quality (7.4.1.8) for a received power in dBm, linear from 0 at
+/// -80 dBm to 255 at -30 dBm.
+pub fn rssi_to_lqi(rssi: i8) -> u8 {
+    const FLOOR_DBM: i16 = -80;
+    const CEILING_DBM: i16 = -30;
+
+    let rssi = i16::from(rssi);
+    if rssi <= FLOOR_DBM {
+        return 0;
+    }
+    if rssi > CEILING_DBM {
+        return u8::MAX;
+    }
+    ((rssi - FLOOR_DBM) * i16::from(u8::MAX) / (CEILING_DBM - FLOOR_DBM)) as u8
+}
+
 /// The radio's complete configuration, applied as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -145,5 +161,23 @@ pub trait RadioDriver {
             }
             waiter.wait().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lqi_is_linear_between_the_floor_and_the_ceiling() {
+        assert_eq!(rssi_to_lqi(i8::MIN), 0);
+        assert_eq!(rssi_to_lqi(-80), 0);
+        assert_eq!(rssi_to_lqi(-55), 127);
+        assert_eq!(rssi_to_lqi(-30), u8::MAX);
+        assert_eq!(rssi_to_lqi(i8::MAX), u8::MAX);
+        assert!(
+            (i8::MIN..i8::MAX).all(|rssi| rssi_to_lqi(rssi) <= rssi_to_lqi(rssi + 1)),
+            "a stronger signal never reports a worse link"
+        );
     }
 }
