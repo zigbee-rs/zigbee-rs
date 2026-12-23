@@ -89,13 +89,15 @@ jobs:
       fail-fast: false
       matrix:
         # one entry per chip, plus every logging backend on the primary one.
-        # A new backend adds its own entries here (nrf52840, nrf52833).
-        features:
-          - esp32c6
-          - esp32c6,log
-          - esp32c6,defmt
-          - esp32c5,defmt
-          - esp32h2,defmt
+        # The target travels with the entry because the crate's
+        # `.cargo/config.toml` pins the Espressif one, which a backend for
+        # another architecture must not inherit.
+        include:
+          - { features: esp32c6, target: riscv32imac-unknown-none-elf }
+          - { features: "esp32c6,log", target: riscv32imac-unknown-none-elf }
+          - { features: "esp32c6,defmt", target: riscv32imac-unknown-none-elf }
+          - { features: "esp32c5,defmt", target: riscv32imac-unknown-none-elf }
+          - { features: "esp32h2,defmt", target: riscv32imac-unknown-none-elf }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -111,7 +113,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rust-src
-          targets: riscv32imac-unknown-none-elf
+          targets: ${{ matrix.target }}
 
       - name: Cache dependencies
         uses: actions/cache@v5
@@ -128,7 +130,7 @@ jobs:
         working-directory: zigbee-mac
         env:
           CARGO_INCREMENTAL: 0
-        run: cargo clippy --no-default-features --features ${{ matrix.features }} -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --no-default-features --features ${{ matrix.features }} -- -D warnings
 
   coverage:
     runs-on: ubuntu-latest
