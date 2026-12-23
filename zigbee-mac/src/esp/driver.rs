@@ -15,7 +15,6 @@ use esp_hal::rng::Rng;
 use esp_hal::rtc_cntl::WakeLock;
 use esp_radio::ieee802154::Config;
 use esp_radio::ieee802154::Ieee802154;
-use esp_radio::ieee802154::rssi_to_lqi;
 use zigbee_types::select;
 
 use crate::frame::FCS_LEN;
@@ -27,6 +26,7 @@ use crate::radio::RandomSource;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
 use crate::radio::TxOutcome;
+use crate::radio::rssi_to_lqi;
 
 const FRAME_SIZE: usize = 129;
 
