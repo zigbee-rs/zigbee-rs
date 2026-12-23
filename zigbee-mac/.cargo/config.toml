@@ -1,12 +1,13 @@
+# esp-hal's linker script and flags belong to the Espressif target alone, so
+# a backend for another architecture does not link against them
 [target.riscv32imac-unknown-none-elf]
 runner    = "espflash flash --monitor"
-
-[build]
 rustflags = [
   "-C", "link-arg=-Tlinkall.x",
   "-C", "force-frame-pointers",
 ]
 
+[build]
 target = "riscv32imac-unknown-none-elf"
 
 [unstable]
