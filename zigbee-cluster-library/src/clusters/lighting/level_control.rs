@@ -8,8 +8,11 @@ use core::sync::atomic::Ordering;
 use zigbee_core::zdo::ClusterReply;
 use zigbee_core::zdo::ClusterRequest;
 use zigbee_core::zdo::ClusterRequestHandler;
+use zigbee_types::sync::Notify;
 
+use crate::clusters::general::on_off::OnOffServer;
 use crate::frame::Status;
+use crate::observe::Observable;
 use crate::reporting::AttributeReporting;
 use crate::server::ClusterCommand;
 use crate::server::ClusterServer;
@@ -62,7 +65,8 @@ const LEVEL_MAX: u8 = 0xfe;
 /// Single-light Level Control server for instantaneous move-to and step commands.
 pub struct LevelControlServer<'a> {
     current_level: AtomicU8,
-    on_off_change: AtomicU8,
+    changes: Notify,
+    on_off: Option<&'a OnOffServer<'a>>,
     reporting: Option<&'a dyn AttributeReporting>,
 }
 
@@ -74,9 +78,18 @@ impl<'a> LevelControlServer<'a> {
             } else {
                 initial_level
             }),
-            on_off_change: AtomicU8::new(0),
+            changes: Notify::new(),
+            on_off: None,
             reporting: None,
         }
+    }
+
+    /// Link to the On/Off server on the same endpoint, which the 'with On/Off'
+    /// commands switch (ZCL 3.10.2.3.6).
+    #[must_use]
+    pub const fn with_on_off(mut self, on_off: &'a OnOffServer<'a>) -> Self {
+        self.on_off = Some(on_off);
+        self
     }
 
     #[must_use]
@@ -90,16 +103,9 @@ impl<'a> LevelControlServer<'a> {
     }
 
     pub fn set_current_level(&self, level: u8) {
-        self.current_level
-            .store(level.min(LEVEL_MAX), Ordering::Relaxed);
-    }
-
-    /// Consume the On/Off effect requested by the last With-On/Off command.
-    pub fn take_on_off_change(&self) -> Option<bool> {
-        match self.on_off_change.swap(0, Ordering::Relaxed) {
-            1 => Some(false),
-            2 => Some(true),
-            _ => None,
+        let level = level.min(LEVEL_MAX);
+        if self.current_level.swap(level, Ordering::Relaxed) != level {
+            self.changes.notify();
         }
     }
 
@@ -107,15 +113,16 @@ impl<'a> LevelControlServer<'a> {
         if level == u8::MAX {
             return CommandOutcome::Status(Status::InvalidField);
         }
-        let level = level.min(LEVEL_MAX);
-        self.current_level.store(level, Ordering::Relaxed);
-        let effect = if with_on_off {
-            if level == 0 { 1 } else { 2 }
-        } else {
-            0
-        };
-        self.on_off_change.store(effect, Ordering::Relaxed);
+        self.move_to(level, with_on_off);
         CommandOutcome::Status(Status::Success)
+    }
+
+    // ZCL 3.10.2.3.6: on above the minimum level, off at it
+    fn move_to(&self, level: u8, with_on_off: bool) {
+        self.set_current_level(level);
+        if let (true, Some(on_off)) = (with_on_off, self.on_off) {
+            on_off.set_on_off(self.current_level() > 0);
+        }
     }
 
     fn step(&self, mode: u8, amount: u8, with_on_off: bool) -> CommandOutcome {
@@ -125,14 +132,21 @@ impl<'a> LevelControlServer<'a> {
             1 => current.saturating_sub(amount),
             _ => return CommandOutcome::Status(Status::InvalidField),
         };
-        self.set_current_level(level);
-        let effect = if with_on_off {
-            if level == 0 { 1 } else { 2 }
-        } else {
-            0
-        };
-        self.on_off_change.store(effect, Ordering::Relaxed);
+        self.move_to(level, with_on_off);
         CommandOutcome::Status(Status::Success)
+    }
+}
+
+impl Observable for LevelControlServer<'_> {
+    /// The `CurrentLevel`.
+    type State = u8;
+
+    fn state(&self) -> u8 {
+        self.current_level()
+    }
+
+    fn changes(&self) -> &Notify {
+        &self.changes
     }
 }
 
@@ -177,10 +191,7 @@ impl ClusterServer for LevelControlServer<'_> {
                 };
                 self.step(data[0], data[1], command.id.0 == command::STEP_WITH_ON_OFF)
             }
-            command::STOP | command::STOP_WITH_ON_OFF => {
-                self.on_off_change.store(0, Ordering::Relaxed);
-                CommandOutcome::Status(Status::Success)
-            }
+            command::STOP | command::STOP_WITH_ON_OFF => CommandOutcome::Status(Status::Success),
             _ => CommandOutcome::Status(Status::UnsupCommand),
         }
     }
@@ -210,21 +221,33 @@ mod tests {
     }
 
     #[test]
-    fn move_to_level_sets_level_and_on_off_effect() {
-        let server = LevelControlServer::new(128);
+    fn move_to_level_with_on_off_switches_the_linked_on_off_server() {
+        let on_off = OnOffServer::new();
+        let server = LevelControlServer::new(128).with_on_off(&on_off);
         assert_eq!(
             run(&server, command::MOVE_TO_LEVEL_WITH_ON_OFF, &[200, 0, 0]),
             CommandOutcome::Status(Status::Success)
         );
         assert_eq!(server.current_level(), 200);
-        assert_eq!(server.take_on_off_change(), Some(true));
+        assert!(on_off.on_off());
 
         assert_eq!(
             run(&server, command::MOVE_TO_LEVEL_WITH_ON_OFF, &[0, 0, 0]),
             CommandOutcome::Status(Status::Success)
         );
         assert_eq!(server.current_level(), 0);
-        assert_eq!(server.take_on_off_change(), Some(false));
+        assert!(!on_off.on_off());
+    }
+
+    #[test]
+    fn move_to_level_leaves_the_linked_on_off_server_alone() {
+        let on_off = OnOffServer::new();
+        let server = LevelControlServer::new(128).with_on_off(&on_off);
+        assert_eq!(
+            run(&server, command::MOVE_TO_LEVEL, &[200, 0, 0]),
+            CommandOutcome::Status(Status::Success)
+        );
+        assert!(!on_off.on_off());
     }
 
     #[test]
@@ -241,7 +264,9 @@ mod tests {
 
     #[test]
     fn step_command_adjusts_level_within_the_supported_range() {
-        let server = LevelControlServer::new(128);
+        let on_off = OnOffServer::new();
+        on_off.set_on_off(true);
+        let server = LevelControlServer::new(128).with_on_off(&on_off);
         assert_eq!(
             run(&server, command::STEP, &[0, 20, 0, 0]),
             CommandOutcome::Status(Status::Success)
@@ -253,7 +278,7 @@ mod tests {
             CommandOutcome::Status(Status::Success)
         );
         assert_eq!(server.current_level(), 0);
-        assert_eq!(server.take_on_off_change(), Some(false));
+        assert!(!on_off.on_off());
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //!
 //! Switches a device between its "on" and "off" states. [`OnOffServer`] owns
 //! the `OnOff` attribute and answers the Off/On/Toggle commands; the
-//! application reads [`OnOffServer::on_off`] to drive the hardware.
+//! application reads [`OnOffServer::on_off`] or subscribes to its changes to
+//! drive the hardware.
 
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
@@ -12,8 +13,10 @@ use core::sync::atomic::Ordering;
 use zigbee_core::zdo::ClusterReply;
 use zigbee_core::zdo::ClusterRequest;
 use zigbee_core::zdo::ClusterRequestHandler;
+use zigbee_types::sync::Notify;
 
 use crate::frame::Status;
+use crate::observe::Observable;
 use crate::reporting::AttributeReporting;
 use crate::server::ClusterCommand;
 use crate::server::ClusterServer;
@@ -66,11 +69,13 @@ pub mod command {
 /// On/Off cluster server (ZCL 3.8).
 ///
 /// The mandatory attribute and the three mandatory commands. The server only
-/// tracks the state; the application polls [`on_off`](Self::on_off) — or
-/// watches it change — and drives the hardware from it.
+/// tracks the state; the application reads [`on_off`](Self::on_off) or
+/// [`subscribe`](Observable::subscribe)s to its changes and drives the
+/// hardware from it.
 #[derive(Default)]
 pub struct OnOffServer<'a> {
     on_off: AtomicBool,
+    changes: Notify,
     reporting: Option<&'a dyn AttributeReporting>,
 }
 
@@ -80,6 +85,7 @@ impl<'a> OnOffServer<'a> {
     pub const fn new() -> Self {
         Self {
             on_off: AtomicBool::new(false),
+            changes: Notify::new(),
             reporting: None,
         }
     }
@@ -104,12 +110,29 @@ impl<'a> OnOffServer<'a> {
 
     /// Set the state, as a local control (a switch on the device) would.
     pub fn set_on_off(&self, on: bool) {
-        self.on_off.store(on, Ordering::Relaxed);
+        if self.on_off.swap(on, Ordering::Relaxed) != on {
+            self.changes.notify();
+        }
     }
 
     /// Flip the state and report what it became.
     pub fn toggle(&self) -> bool {
-        !self.on_off.fetch_xor(true, Ordering::Relaxed)
+        let on = !self.on_off.fetch_xor(true, Ordering::Relaxed);
+        self.changes.notify();
+        on
+    }
+}
+
+impl Observable for OnOffServer<'_> {
+    /// Whether the device is on.
+    type State = bool;
+
+    fn state(&self) -> bool {
+        self.on_off()
+    }
+
+    fn changes(&self) -> &Notify {
+        &self.changes
     }
 }
 

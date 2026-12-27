@@ -9,8 +9,10 @@ use core::sync::atomic::Ordering;
 use zigbee_core::zdo::ClusterReply;
 use zigbee_core::zdo::ClusterRequest;
 use zigbee_core::zdo::ClusterRequestHandler;
+use zigbee_types::sync::Notify;
 
 use crate::frame::Status;
+use crate::observe::Observable;
 use crate::reporting::AttributeReporting;
 use crate::server::ClusterCommand;
 use crate::server::ClusterServer;
@@ -122,11 +124,24 @@ pub const PHYSICAL_MAX_MIREDS: u16 = 454;
 const MAX_XY: u16 = 0xfeff;
 const COLOR_CAPABILITIES_SUPPORTED: u16 = 0x0019;
 
+/// The color a light should show, in the active [`ColorMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Color {
+    /// `CurrentHue` and `CurrentSaturation`, each `0..=254`.
+    HueSaturation { hue: u8, saturation: u8 },
+    /// `CurrentX` and `CurrentY`, in 1/65536 of the CIE xy coordinates.
+    Xy { x: u16, y: u16 },
+    /// `ColorTemperatureMireds`.
+    ColorTemperature { mireds: u16 },
+}
+
 /// Single-light Color Control server for hue, saturation and color temperature.
 pub struct ColorControlServer<'a> {
     color_temperature_mireds: AtomicU16,
     color: AtomicU32,
     xy: AtomicU32,
+    changes: Notify,
     reporting: Option<&'a dyn AttributeReporting>,
 }
 
@@ -136,6 +151,7 @@ impl<'a> ColorControlServer<'a> {
             color_temperature_mireds: AtomicU16::new(clamp_mireds(initial_mireds)),
             color: AtomicU32::new((ColorMode::ColorTemperature as u32) << 16),
             xy: AtomicU32::new(0x5439_500f),
+            changes: Notify::new(),
             reporting: None,
         }
     }
@@ -161,7 +177,9 @@ impl<'a> ColorControlServer<'a> {
         let value = u32::from(hue.min(254))
             | (u32::from(saturation.min(254)) << 8)
             | ((ColorMode::HueSaturation as u32) << 16);
-        self.color.store(value, Ordering::Relaxed);
+        if self.color.swap(value, Ordering::Relaxed) != value {
+            self.changes.notify();
+        }
     }
 
     pub fn xy(&self) -> (u16, u16) {
@@ -174,23 +192,52 @@ impl<'a> ColorControlServer<'a> {
     }
 
     pub fn set_xy(&self, x: u16, y: u16) {
-        self.xy
-            .store(u32::from(x) | (u32::from(y) << 16), Ordering::Relaxed);
-        let _ = self
-            .color
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some((value & 0xffff) | ((ColorMode::Xy as u32) << 16))
-            });
+        let value = u32::from(x) | (u32::from(y) << 16);
+        let moved = self.xy.swap(value, Ordering::Relaxed) != value;
+        if self.switch_mode(ColorMode::Xy) || moved {
+            self.changes.notify();
+        }
     }
 
     pub fn set_color_temperature_mireds(&self, mireds: u16) {
-        self.color_temperature_mireds
-            .store(clamp_mireds(mireds), Ordering::Relaxed);
-        let _ = self
+        let mireds = clamp_mireds(mireds);
+        let moved = self
+            .color_temperature_mireds
+            .swap(mireds, Ordering::Relaxed)
+            != mireds;
+        if self.switch_mode(ColorMode::ColorTemperature) || moved {
+            self.changes.notify();
+        }
+    }
+
+    fn switch_mode(&self, mode: ColorMode) -> bool {
+        let with_mode = |value: u32| (value & 0xffff) | ((mode as u32) << 16);
+        let previous = self
             .color
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some((value & 0xffff) | ((ColorMode::ColorTemperature as u32) << 16))
-            });
+            .update(Ordering::Relaxed, Ordering::Relaxed, with_mode);
+        previous != with_mode(previous)
+    }
+}
+
+impl Observable for ColorControlServer<'_> {
+    type State = Color;
+
+    fn state(&self) -> Color {
+        let (mode, hue, saturation) = self.color();
+        match mode {
+            ColorMode::HueSaturation => Color::HueSaturation { hue, saturation },
+            ColorMode::Xy => {
+                let (x, y) = self.xy();
+                Color::Xy { x, y }
+            }
+            ColorMode::ColorTemperature => Color::ColorTemperature {
+                mireds: self.color_temperature_mireds(),
+            },
+        }
+    }
+
+    fn changes(&self) -> &Notify {
+        &self.changes
     }
 }
 
@@ -505,5 +552,38 @@ mod tests {
         assert_eq!(server.xy(), (0xfeff, 0xfeff));
         server.set_color_temperature_mireds(370);
         assert!(server.color().0 == ColorMode::ColorTemperature);
+    }
+
+    #[test]
+    fn notifies_on_value_and_mode_changes_only() {
+        let server = ColorControlServer::new(370);
+        let generation = || server.changes().generation();
+        let start = generation();
+
+        server.set_color_temperature_mireds(370);
+        assert_eq!(generation(), start);
+
+        server.set_xy(1, 2);
+        assert_eq!(generation(), start + 1);
+        assert_eq!(server.state(), Color::Xy { x: 1, y: 2 });
+
+        server.set_xy(1, 3);
+        server.set_xy(1, 3);
+        assert_eq!(generation(), start + 2);
+
+        // same mireds as before, but the mode switches back
+        server.set_color_temperature_mireds(370);
+        assert_eq!(generation(), start + 3);
+        assert_eq!(server.state(), Color::ColorTemperature { mireds: 370 });
+
+        server.set_hue_and_saturation(42, 180);
+        assert_eq!(generation(), start + 4);
+        assert_eq!(
+            server.state(),
+            Color::HueSaturation {
+                hue: 42,
+                saturation: 180
+            }
+        );
     }
 }

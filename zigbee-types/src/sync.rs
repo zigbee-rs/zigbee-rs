@@ -2,14 +2,20 @@
 //!
 //! Runtime-agnostic: built on plain wakers, usable from any executor.
 
+use core::cell::UnsafeCell;
+use core::fmt;
 use core::future::Future;
 use core::future::poll_fn;
+use core::marker::PhantomPinned;
 use core::mem;
+use core::pin::Pin;
+use core::ptr::NonNull;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::AtomicU16;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
+use core::task::Context;
 use core::task::Poll;
 use core::task::Waker;
 
@@ -169,6 +175,195 @@ impl<T> Signal<T> {
             }
         })
         .await
+    }
+}
+
+/// Broadcasts that something changed to any number of waiting tasks.
+///
+/// Every change bumps a generation count; a waiter remembers the generation
+/// it last saw and resolves once it moves on, so it never misses a change.
+/// Several changes before a waiter runs arrive as one wakeup. Each waiter
+/// keeps its own slot inside its future, so there is no limit on how many
+/// wait at once.
+pub struct Notify {
+    generation: AtomicU32,
+    waiters: Mutex<WaitList>,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for Notify {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notify")
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Notify {
+    /// Creates a notifier nobody waits on yet.
+    pub const fn new() -> Self {
+        Self {
+            generation: AtomicU32::new(0),
+            waiters: Mutex::new(WaitList { head: None }),
+        }
+    }
+
+    /// Record a change and wake every waiter.
+    ///
+    /// Takes a spin lock: never call it from an interrupt.
+    pub fn notify(&self) {
+        // bumped before taking the lock: a waiter that checks under the lock
+        // either sees the new generation or is in the list to be woken
+        self.generation.fetch_add(1, Ordering::Release);
+        let list = self.waiters.lock();
+        let mut cursor = list.head;
+        while let Some(waiter) = cursor {
+            // SAFETY: a linked waiter is pinned and alive, and the lock is held
+            let waiter = unsafe { &mut *waiter.as_ptr() };
+            if let Some(waker) = waiter.waker.take() {
+                waker.wake();
+            }
+            cursor = waiter.next;
+        }
+    }
+
+    /// Number of changes so far; hand it to [`Self::wait_after`] to wait for
+    /// the next one.
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Resolves with the current generation once it differs from `seen`.
+    pub fn wait_after(&self, seen: u32) -> WaitAfter<'_> {
+        WaitAfter {
+            notify: self,
+            seen,
+            waiter: UnsafeCell::new(Waiter {
+                waker: None,
+                prev: None,
+                next: None,
+                linked: false,
+            }),
+            _pinned: PhantomPinned,
+        }
+    }
+}
+
+// intrusive list of the waiting futures' slots, only touched under the lock
+struct WaitList {
+    head: Option<NonNull<Waiter>>,
+}
+
+// SAFETY: the pointers are only followed while the owning `Notify`'s lock is
+// held, which serializes every access to the linked slots
+unsafe impl Send for WaitList {}
+
+impl WaitList {
+    // SAFETY: the lock is held and `waiter` belongs to a pinned, live future
+    unsafe fn link(&mut self, waiter: NonNull<Waiter>) {
+        let slot = unsafe { &mut *waiter.as_ptr() };
+        if slot.linked {
+            return;
+        }
+        slot.prev = None;
+        slot.next = self.head;
+        if let Some(head) = self.head {
+            unsafe { (*head.as_ptr()).prev = Some(waiter) };
+        }
+        self.head = Some(waiter);
+        slot.linked = true;
+    }
+
+    // SAFETY: the lock is held and `waiter` belongs to a pinned, live future
+    unsafe fn unlink(&mut self, waiter: NonNull<Waiter>) {
+        let slot = unsafe { &mut *waiter.as_ptr() };
+        if !slot.linked {
+            return;
+        }
+        match slot.prev {
+            Some(prev) => unsafe { (*prev.as_ptr()).next = slot.next },
+            None => self.head = slot.next,
+        }
+        if let Some(next) = slot.next {
+            unsafe { (*next.as_ptr()).prev = slot.prev };
+        }
+        slot.prev = None;
+        slot.next = None;
+        slot.waker = None;
+        slot.linked = false;
+    }
+}
+
+struct Waiter {
+    waker: Option<Waker>,
+    prev: Option<NonNull<Waiter>>,
+    next: Option<NonNull<Waiter>>,
+    linked: bool,
+}
+
+/// Future of [`Notify::wait_after`].
+///
+/// Links itself into the notifier's list while pending and unlinks when it
+/// resolves or is dropped.
+pub struct WaitAfter<'a> {
+    notify: &'a Notify,
+    seen: u32,
+    waiter: UnsafeCell<Waiter>,
+    // the list points into `waiter`, so the future must not move once polled
+    _pinned: PhantomPinned,
+}
+
+// SAFETY: the slot is only touched under the notifier's lock
+unsafe impl Send for WaitAfter<'_> {}
+
+impl WaitAfter<'_> {
+    fn slot(&self) -> NonNull<Waiter> {
+        // SAFETY: `UnsafeCell::get` never returns null
+        unsafe { NonNull::new_unchecked(self.waiter.get()) }
+    }
+}
+
+impl Future for WaitAfter<'_> {
+    type Output = u32;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+        let this = self.into_ref().get_ref();
+        let slot = this.slot();
+        let mut list = this.notify.waiters.lock();
+        let generation = this.notify.generation();
+        if generation != this.seen {
+            // SAFETY: lock held; `this` is pinned and alive
+            unsafe { list.unlink(slot) };
+            return Poll::Ready(generation);
+        }
+        // SAFETY: lock held; `this` is pinned, so the slot stays put until
+        // `drop` unlinks it
+        unsafe {
+            let waiter = &mut *slot.as_ptr();
+            if !waiter
+                .waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+            {
+                waiter.waker = Some(cx.waker().clone());
+            }
+            list.link(slot);
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitAfter<'_> {
+    fn drop(&mut self) {
+        let slot = self.slot();
+        let mut list = self.notify.waiters.lock();
+        // SAFETY: lock held; a linked slot was pinned, so it is still here
+        unsafe { list.unlink(slot) };
     }
 }
 
@@ -763,9 +958,8 @@ impl<'a, V: Table> TableMut<'a, V> {
 mod tests {
     extern crate std;
 
-    use core::future::Future;
     use core::pin::pin;
-    use core::task::Context;
+    use std::boxed::Box;
     use std::sync::Arc;
     use std::task::Wake;
 
@@ -921,6 +1115,84 @@ mod tests {
                 .is_pending()
         );
         assert_eq!(wakes(&first), 1);
+    }
+
+    fn poll_with<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(waker))
+    }
+
+    #[test]
+    fn notify_wakes_every_waiter_once_per_change() {
+        let notify = Notify::new();
+        let (first, first_waker) = counting_waker();
+        let (second, second_waker) = counting_waker();
+        let mut first_wait = pin!(notify.wait_after(notify.generation()));
+        let mut second_wait = pin!(notify.wait_after(notify.generation()));
+
+        assert!(poll_with(first_wait.as_mut(), &first_waker).is_pending());
+        assert!(poll_with(second_wait.as_mut(), &second_waker).is_pending());
+
+        notify.notify();
+        notify.notify();
+        assert_eq!((wakes(&first), wakes(&second)), (1, 1));
+        assert_eq!(poll_with(first_wait, &first_waker), Poll::Ready(2));
+        assert_eq!(poll_with(second_wait, &second_waker), Poll::Ready(2));
+    }
+
+    #[test]
+    fn notify_before_the_first_poll_is_not_missed() {
+        let notify = Notify::new();
+        let wait = pin!(notify.wait_after(notify.generation()));
+        notify.notify();
+        assert_eq!(poll_with(wait, Waker::noop()), Poll::Ready(1));
+    }
+
+    #[test]
+    fn notify_wakes_the_latest_waker_only() {
+        let notify = Notify::new();
+        let (stale, stale_waker) = counting_waker();
+        let (current, current_waker) = counting_waker();
+        let mut wait = pin!(notify.wait_after(0));
+
+        assert!(poll_with(wait.as_mut(), &stale_waker).is_pending());
+        assert!(poll_with(wait.as_mut(), &current_waker).is_pending());
+
+        notify.notify();
+        assert_eq!((wakes(&stale), wakes(&current)), (0, 1));
+    }
+
+    #[test]
+    fn dropped_waiters_leave_the_list_intact() {
+        let notify = Notify::new();
+        let (first, first_waker) = counting_waker();
+        let (last, last_waker) = counting_waker();
+        let mut first_wait = Box::pin(notify.wait_after(0));
+        let mut middle_wait = Box::pin(notify.wait_after(0));
+        let mut last_wait = Box::pin(notify.wait_after(0));
+
+        assert!(poll_with(first_wait.as_mut(), &first_waker).is_pending());
+        assert!(poll_with(middle_wait.as_mut(), Waker::noop()).is_pending());
+        assert!(poll_with(last_wait.as_mut(), &last_waker).is_pending());
+        drop(middle_wait);
+
+        notify.notify();
+        assert_eq!((wakes(&first), wakes(&last)), (1, 1));
+
+        // the head and the tail unlink too, leaving an empty list behind
+        drop(last_wait);
+        drop(first_wait);
+        assert!(notify.waiters.lock().head.is_none());
+    }
+
+    #[test]
+    fn resolved_waiter_unlinks_itself() {
+        let notify = Notify::new();
+        let mut wait = pin!(notify.wait_after(0));
+        assert!(poll_with(wait.as_mut(), Waker::noop()).is_pending());
+
+        notify.notify();
+        assert_eq!(poll_with(wait.as_mut(), Waker::noop()), Poll::Ready(1));
+        assert!(notify.waiters.lock().head.is_none());
     }
 
     #[test]

@@ -43,6 +43,7 @@ macro_rules! bad_input {
 
 pub mod clusters;
 pub mod frame;
+pub mod observe;
 pub mod profile;
 pub mod reporting;
 pub mod sender;
