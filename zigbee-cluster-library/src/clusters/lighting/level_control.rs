@@ -117,11 +117,15 @@ impl<'a> LevelControlServer<'a> {
         CommandOutcome::Status(Status::Success)
     }
 
-    // ZCL 3.10.2.3.6: on above the minimum level, off at it
+    // ZCL 3.10.2.3.6: on before rising above the minimum level, off at it
     fn move_to(&self, level: u8, with_on_off: bool) {
+        let on_off = self.on_off.filter(|_| with_on_off);
+        if let (Some(on_off), 1..) = (on_off, level) {
+            on_off.set_on_off(true);
+        }
         self.set_current_level(level);
-        if let (true, Some(on_off)) = (with_on_off, self.on_off) {
-            on_off.set_on_off(self.current_level() > 0);
+        if let (Some(on_off), 0) = (on_off, level) {
+            on_off.set_on_off(false);
         }
     }
 

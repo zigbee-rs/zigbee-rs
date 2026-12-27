@@ -27,5 +27,8 @@ zigbee-mac.workspace = true
 zigbee-macros.workspace = true
 zigbee-types.workspace = true
 
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+
 [package.metadata.docs.rs]
 all-features = true

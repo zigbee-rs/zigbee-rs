@@ -238,7 +238,9 @@ async fn identify_task() {
     loop {
         identify.until(|remaining| *remaining > 0).await;
         Timer::after_secs(1).await;
-        println!("Identifying ({}s remaining)", IDENTIFY.tick(1));
+        if IDENTIFY.is_identifying() {
+            println!("Identifying ({}s remaining)", IDENTIFY.tick(1));
+        }
     }
 }
 

@@ -2,6 +2,7 @@
 //!
 //! Runtime-agnostic: built on plain wakers, usable from any executor.
 
+use core::cell::RefCell;
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::future::Future;
@@ -20,6 +21,7 @@ use core::task::Poll;
 use core::task::Waker;
 
 use atomic_waker::AtomicWaker;
+use critical_section::Mutex as CriticalSectionMutex;
 use spin::Mutex;
 
 /// Run `fut` until it completes or `timeout` elapses first.
@@ -187,7 +189,7 @@ impl<T> Signal<T> {
 /// wait at once.
 pub struct Notify {
     generation: AtomicU32,
-    waiters: Mutex<WaitList>,
+    waiters: CriticalSectionMutex<RefCell<WaitList>>,
 }
 
 impl Default for Notify {
@@ -209,27 +211,29 @@ impl Notify {
     pub const fn new() -> Self {
         Self {
             generation: AtomicU32::new(0),
-            waiters: Mutex::new(WaitList { head: None }),
+            waiters: CriticalSectionMutex::new(RefCell::new(WaitList { head: None })),
         }
     }
 
     /// Record a change and wake every waiter.
     ///
-    /// Takes a spin lock: never call it from an interrupt.
+    /// Safe to call from an interrupt.
     pub fn notify(&self) {
-        // bumped before taking the lock: a waiter that checks under the lock
+        // bumped before the critical section: a waiter that checks inside one
         // either sees the new generation or is in the list to be woken
         self.generation.fetch_add(1, Ordering::Release);
-        let list = self.waiters.lock();
-        let mut cursor = list.head;
-        while let Some(waiter) = cursor {
-            // SAFETY: a linked waiter is pinned and alive, and the lock is held
-            let waiter = unsafe { &mut *waiter.as_ptr() };
-            if let Some(waker) = waiter.waker.take() {
-                waker.wake();
+        critical_section::with(|cs| {
+            let mut cursor = self.waiters.borrow_ref(cs).head;
+            while let Some(waiter) = cursor {
+                // SAFETY: a linked waiter is pinned and alive, and the critical
+                // section keeps others off the list
+                let waiter = unsafe { &mut *waiter.as_ptr() };
+                if let Some(waker) = waiter.waker.take() {
+                    waker.wake();
+                }
+                cursor = waiter.next;
             }
-            cursor = waiter.next;
-        }
+        });
     }
 
     /// Number of changes so far; hand it to [`Self::wait_after`] to wait for
@@ -254,17 +258,18 @@ impl Notify {
     }
 }
 
-// intrusive list of the waiting futures' slots, only touched under the lock
+// intrusive list of the waiting futures' slots, only touched inside a
+// critical section
 struct WaitList {
     head: Option<NonNull<Waiter>>,
 }
 
-// SAFETY: the pointers are only followed while the owning `Notify`'s lock is
-// held, which serializes every access to the linked slots
+// SAFETY: the pointers are only followed inside a critical section, which
+// serializes every access to the linked slots
 unsafe impl Send for WaitList {}
 
 impl WaitList {
-    // SAFETY: the lock is held and `waiter` belongs to a pinned, live future
+    // SAFETY: in the critical section and `waiter` belongs to a pinned, live future
     unsafe fn link(&mut self, waiter: NonNull<Waiter>) {
         let slot = unsafe { &mut *waiter.as_ptr() };
         if slot.linked {
@@ -279,7 +284,7 @@ impl WaitList {
         slot.linked = true;
     }
 
-    // SAFETY: the lock is held and `waiter` belongs to a pinned, live future
+    // SAFETY: in the critical section and `waiter` belongs to a pinned, live future
     unsafe fn unlink(&mut self, waiter: NonNull<Waiter>) {
         let slot = unsafe { &mut *waiter.as_ptr() };
         if !slot.linked {
@@ -318,7 +323,7 @@ pub struct WaitAfter<'a> {
     _pinned: PhantomPinned,
 }
 
-// SAFETY: the slot is only touched under the notifier's lock
+// SAFETY: the slot is only touched inside a critical section
 unsafe impl Send for WaitAfter<'_> {}
 
 impl WaitAfter<'_> {
@@ -334,36 +339,40 @@ impl Future for WaitAfter<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
         let this = self.into_ref().get_ref();
         let slot = this.slot();
-        let mut list = this.notify.waiters.lock();
-        let generation = this.notify.generation();
-        if generation != this.seen {
-            // SAFETY: lock held; `this` is pinned and alive
-            unsafe { list.unlink(slot) };
-            return Poll::Ready(generation);
-        }
-        // SAFETY: lock held; `this` is pinned, so the slot stays put until
-        // `drop` unlinks it
-        unsafe {
-            let waiter = &mut *slot.as_ptr();
-            if !waiter
-                .waker
-                .as_ref()
-                .is_some_and(|waker| waker.will_wake(cx.waker()))
-            {
-                waiter.waker = Some(cx.waker().clone());
+        critical_section::with(|cs| {
+            let mut list = this.notify.waiters.borrow_ref_mut(cs);
+            let generation = this.notify.generation();
+            if generation != this.seen {
+                // SAFETY: in the critical section; `this` is pinned and alive
+                unsafe { list.unlink(slot) };
+                return Poll::Ready(generation);
             }
-            list.link(slot);
-        }
-        Poll::Pending
+            // SAFETY: in the critical section; `this` is pinned, so the slot
+            // stays put until `drop` unlinks it
+            unsafe {
+                let waiter = &mut *slot.as_ptr();
+                if !waiter
+                    .waker
+                    .as_ref()
+                    .is_some_and(|waker| waker.will_wake(cx.waker()))
+                {
+                    waiter.waker = Some(cx.waker().clone());
+                }
+                list.link(slot);
+            }
+            Poll::Pending
+        })
     }
 }
 
 impl Drop for WaitAfter<'_> {
     fn drop(&mut self) {
         let slot = self.slot();
-        let mut list = self.notify.waiters.lock();
-        // SAFETY: lock held; a linked slot was pinned, so it is still here
-        unsafe { list.unlink(slot) };
+        critical_section::with(|cs| {
+            // SAFETY: in the critical section; a linked slot was pinned, so it
+            // is still here
+            unsafe { self.notify.waiters.borrow_ref_mut(cs).unlink(slot) };
+        });
     }
 }
 
@@ -1181,7 +1190,11 @@ mod tests {
         // the head and the tail unlink too, leaving an empty list behind
         drop(last_wait);
         drop(first_wait);
-        assert!(notify.waiters.lock().head.is_none());
+        assert!(critical_section::with(|cs| notify
+            .waiters
+            .borrow_ref(cs)
+            .head
+            .is_none()));
     }
 
     #[test]
@@ -1192,7 +1205,11 @@ mod tests {
 
         notify.notify();
         assert_eq!(poll_with(wait.as_mut(), Waker::noop()), Poll::Ready(1));
-        assert!(notify.waiters.lock().head.is_none());
+        assert!(critical_section::with(|cs| notify
+            .waiters
+            .borrow_ref(cs)
+            .head
+            .is_none()));
     }
 
     #[test]

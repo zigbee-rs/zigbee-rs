@@ -21,11 +21,15 @@ defmt = ["dep:defmt", "heapless/defmt"]
 atomic-waker.workspace = true
 defmt = { workspace = true, optional = true }
 byte.workspace = true
+critical-section = "1.2"
 heapless.workspace = true
 spin.workspace = true
 embedded-storage.workspace = true
 
 zigbee-macros.workspace = true
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
 
 [package.metadata.docs.rs]
 all-features = true
