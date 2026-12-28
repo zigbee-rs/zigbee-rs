@@ -68,21 +68,21 @@ pub enum Status {
     /// ~The specified general ZCL command is not supported on the device.~
     ///
     /// Use [`Status::UnsupCommand`]
-    #[deprecated(note = "Use `Status::UnsupCommand`")]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::UnsupCommand`")]
     UnsupGeneralCommand = 0x82,
     /// ~A manufacturer specific unicast, cluster specific command was received
     /// with an unknown manufacturer code, or the manufacturer code was
     /// recognized but the command is not supported.~
     ///
     /// Use [`Status::UnsupCommand`]
-    #[deprecated = "Use `Status::UnsupCommand`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::UnsupCommand`")]
     UnsupManufClusterCommand = 0x83,
     /// ~A manufacturer specific unicast, ZCL specific command was received with
     /// an unknown manufacturer code, or the manufacturer code was recognized
     /// but the command is not supported.~
     ///
     /// Use [`Status::UnsupCommand`]
-    #[deprecated = "Use `Status::UnsupCommand`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::UnsupCommand`")]
     UnsupManufGeneralCommand = 0x84,
     /// At least one field of the command contains an incorrect value, according
     /// to the specification the device is implemented to
@@ -105,7 +105,7 @@ pub enum Status {
     /// entry already being present in the table.~
     ///
     /// Use [`Status::Success`]
-    #[deprecated = "Use `Status::Success`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::Success`")]
     DuplicateExists = 0x8a,
     /// The requested information (e.g., table entry) could not be found.
     NotFound = 0x8b,
@@ -120,19 +120,19 @@ pub enum Status {
     /// authorized to read. No action taken.~
     ///
     /// Use [`Status::NotAuthorized`]
-    #[deprecated = "Use Status::NotAuthorized"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use Status::NotAuthorized")]
     WriteOnly = 0x8f,
     /// ~Setting the requested values would put the device in an inconsistent
     /// state on startup. No action taken.~
     ///
     /// Use [`Status::Failure`]
-    #[deprecated = "Use `Status::Failure`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::Failure`")]
     InconsistentStartupState = 0x90,
     /// ~An attempt has been made to write an attribute that is present but is
     /// defined using an out-of-band method and not over the air.~
     ///
     /// Use [`Status::Failure`]
-    #[deprecated = "Use `Status::Failure`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::Failure`")]
     DefinedOutOfBand = 0x91,
     /// The supplied values (e.g., contents of table cells) are inconsistent.
     ///
@@ -142,7 +142,7 @@ pub enum Status {
     /// sufficient to perform this action.~
     ///
     /// Use [`Status::Failure`]
-    #[deprecated = "Use `Status::Failure`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::Failure`")]
     ActionDenied = 0x93,
     /// The exchange was aborted due to excessive response time.
     Timeout = 0x94,
@@ -164,12 +164,12 @@ pub enum Status {
     /// ~An operation was unsuccessful due to a hardware failure.~
     ///
     /// Use [`Status::Failure`]
-    #[deprecated = "Use `Status::Failure`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::Failure`")]
     HardwareFailure = 0xc0,
     /// ~An operation was unsuccessful due to a software failure.~
     ///
     /// Use [`Status::Failure`]
-    #[deprecated = "Use `Status::Failure`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::Failure`")]
     SoftwareFailure = 0xc1,
     /// An error occurred during calibration.
     ///
@@ -181,7 +181,7 @@ pub enum Status {
     /// (maximum or minimum).~
     ///
     /// Use [`Status::Success`]
-    #[deprecated = "Use `Status::Success`"]
+    #[deprecated(since = "0.1.0-alpha.4", note = "Use `Status::Success`")]
     LimitReached = 0xc4,
     Unknown,
 }

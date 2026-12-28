@@ -155,7 +155,7 @@ impl ClusterServer for LevelControlServer<'_> {
             attribute::MAX_LEVEL => MAX_LEVEL.encode(Uint8(LEVEL_MAX), out, offset),
             _ => return Status::UnsupportedAttribute,
         };
-        encoded.map_or_else(|_| Status::InsufficientSpace, |_| Status::Success)
+        encoded.map_or(Status::InsufficientSpace, |_| Status::Success)
     }
 
     fn reporting(&self) -> Option<&dyn AttributeReporting> {
