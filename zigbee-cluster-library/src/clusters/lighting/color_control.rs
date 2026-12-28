@@ -243,7 +243,7 @@ impl ClusterServer for ColorControlServer<'_> {
             ),
             _ => return Status::UnsupportedAttribute,
         };
-        encoded.map_or_else(|_| Status::InsufficientSpace, |_| Status::Success)
+        encoded.map_or(Status::InsufficientSpace, |_| Status::Success)
     }
 
     fn reporting(&self) -> Option<&dyn AttributeReporting> {
