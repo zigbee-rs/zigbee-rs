@@ -23,8 +23,7 @@ use zigbee_core::storage::StorageDriver;
 use zigbee_core::zdo::ClusterRequestHandler;
 use zigbee_core::zdo::RejoinScan;
 use zigbee_core::zdo::ZigbeeDevice;
-use zigbee_mac::mlme::Mlme;
-use zigbee_mac::radio::RadioDriver;
+use zigbee_mac::mlme::Mac;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 use zigbee_types::select;
@@ -63,8 +62,8 @@ pub enum StackStopped {
 /// Build it once, keep it alive for the program (a `StaticCell` does), and
 /// spawn [`Self::run`] in a task; every other task borrows the same instance
 /// to talk to the network.
-pub struct Stack<'d, R: RadioDriver, D, H, S = NoStorage> {
-    device: ZigbeeDevice<R, D>,
+pub struct Stack<'d, M: Mac, D, H, S = NoStorage> {
+    device: ZigbeeDevice<M, D>,
     delay: D,
     config: StackConfig<'d>,
     handler: H,
@@ -72,9 +71,9 @@ pub struct Stack<'d, R: RadioDriver, D, H, S = NoStorage> {
     bdb: BaseDeviceBehavior,
 }
 
-impl<'d, R, D, H, S> Stack<'d, R, D, H, S>
+impl<'d, M, D, H, S> Stack<'d, M, D, H, S>
 where
-    R: RadioDriver,
+    M: Mac,
     D: DelayNs + Clone,
     H: ClusterRequestHandler,
     S: StorageDriver,
@@ -84,7 +83,7 @@ where
     ///
     /// The information bases must already be restored (`zigbee_core::storage`),
     /// because the NWK layer reads them here.
-    pub fn new(mlme: Mlme<R>, delay: D, config: StackConfig<'d>, handler: H, storage: S) -> Self {
+    pub fn new(mlme: M, delay: D, config: StackConfig<'d>, handler: H, storage: S) -> Self {
         let device = ZigbeeDevice::new(config.zdo(), Nlme::new(mlme, delay.clone()));
         let bdb = BaseDeviceBehavior::new(config.zdo());
         bdb.set_tc_link_key_exchange(config.device().tc_link_key_exchange);
@@ -284,16 +283,16 @@ async fn drive<T>(
     .await
 }
 
-impl<'d, R, D, H, S> Stack<'d, R, D, H, S>
+impl<'d, M, D, H, S> Stack<'d, M, D, H, S>
 where
-    R: RadioDriver,
+    M: Mac,
     D: DelayNs + Clone,
     H: ClusterRequestHandler,
     S: StorageDriver,
 {
     /// The device this stack drives, for everything the application sends and
     /// asks itself (APSDE-SAP, binding, leaving).
-    pub fn device(&self) -> &ZigbeeDevice<R, D> {
+    pub fn device(&self) -> &ZigbeeDevice<M, D> {
         &self.device
     }
 

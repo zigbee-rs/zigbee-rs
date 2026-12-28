@@ -224,19 +224,14 @@ pub(crate) fn pan_descriptor(
         }
     };
 
-    Some(PanDescriptor {
+    Some(PanDescriptor::new(
         channel,
-        coord_addr_mode: match source {
-            Address::Short(_, _) => 0x2,
-            Address::Extended(_, _) => 0x3,
-        },
-        coord_pan_id: source.pan_id().0.into(),
-        coord_address: source,
-        superframe_spec: beacon.superframe_spec,
-        link_quality: lqi,
-        security_use: header.has_security(),
+        source,
+        beacon.superframe_spec,
+        lqi,
+        header.has_security(),
         zigbee_beacon,
-    })
+    ))
 }
 
 pub(crate) fn scan_duration_max_us(duration: u8) -> u32 {

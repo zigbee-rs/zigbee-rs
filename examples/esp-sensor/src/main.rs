@@ -48,6 +48,7 @@ use zigbee_cluster_library::server::UnsupportedClusterResponder;
 use zigbee_cluster_library::types::integers::Int16;
 use zigbee_mac::esp::EspMlme;
 use zigbee_mac::esp::Ieee802154Driver;
+use zigbee_mac::mlme::Mac;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 
@@ -138,7 +139,7 @@ type Handler = (
 );
 
 /// The running stack this application's tasks share.
-type Stack = zigbee::Stack<'static, Ieee802154Driver<'static>, Delay, Handler, ZigbeeFlash>;
+type Stack = zigbee::Stack<'static, EspMlme<'static>, Delay, Handler, ZigbeeFlash>;
 
 static STACK: StaticCell<Stack> = StaticCell::new();
 

@@ -46,11 +46,11 @@ use zigbee_mac::AssociationStatus;
 use zigbee_mac::MacShortAddress;
 use zigbee_mac::PanId;
 use zigbee_mac::mlme::A_RESPONSE_WAIT_TIME;
+use zigbee_mac::mlme::Mac;
 use zigbee_mac::mlme::MacConfig;
 use zigbee_mac::mlme::MacError;
 use zigbee_mac::mlme::Mlme;
 use zigbee_mac::mlme::ScanType;
-use zigbee_mac::radio::RadioDriver;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 use zigbee_types::StorageVec;
@@ -151,8 +151,8 @@ impl From<byte::Error> for NetworkError {
 /// Provides the management service access point (NLME-SAP) that allows
 /// the next higher layer to interact with the NWK layer: network
 /// discovery, formation, joining, rejoining, data transmission, etc.
-pub struct Nlme<R: RadioDriver, D> {
-    mac: Mlme<R>,
+pub struct Nlme<M: Mac, D> {
+    mac: M,
     delay: D,
     nwk_seq: AtomicU8,
     // requested timeout enum awaiting a response (3.6.10.2); 0xff = none
@@ -199,9 +199,9 @@ pub enum KeepaliveMethod {
     None,
 }
 
-impl<R, D> Nlme<R, D>
+impl<M, D> Nlme<M, D>
 where
-    R: RadioDriver,
+    M: Mac,
     D: DelayNs + Clone,
 {
     /// Creates a new instance owning the given MAC and a delay to time the
@@ -211,7 +211,7 @@ where
     /// `nwkIeeeAddress`, so it is valid even when resuming on a network
     /// without re-associating. The information bases must be initialized
     /// first.
-    pub fn new(mac: Mlme<R>, delay: D) -> Self {
+    pub fn new(mac: M, delay: D) -> Self {
         nib::get_ref().update_ieee_address(|value| *value = mac.ieee_address());
         let nwk_seq = AtomicU8::new(mac.random_u8());
         Self {
@@ -2038,7 +2038,7 @@ mod tests {
         radio: MockRadio,
     ) -> (
         std::sync::MutexGuard<'static, ()>,
-        Nlme<MockRadio, YieldDelay>,
+        Nlme<Mlme<MockRadio>, YieldDelay>,
     ) {
         let guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use crate::nwk::nib;
@@ -2770,7 +2770,7 @@ mod tests {
 
     /// Seed the global NIB with a joined-network state: parent neighbor,
     /// addresses, and NWK security material.
-    fn seed_joined_nib(nlme: &Nlme<MockRadio, YieldDelay>) {
+    fn seed_joined_nib(nlme: &Nlme<Mlme<MockRadio>, YieldDelay>) {
         use zigbee_types::ByteArray;
 
         use crate::nwk::nib::NetworkSecurityMaterialDescriptor;

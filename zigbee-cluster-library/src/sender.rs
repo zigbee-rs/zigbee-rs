@@ -13,7 +13,7 @@ use zigbee_core::aps::types::DstAddrMode;
 use zigbee_core::aps::types::SrcEndpoint;
 use zigbee_core::aps::types::TxOptions;
 use zigbee_core::zdo::ZigbeeDevice;
-use zigbee_mac::radio::RadioDriver;
+use zigbee_mac::mlme::Mac;
 
 use crate::reporting::ReportFrame;
 
@@ -94,7 +94,7 @@ pub trait ZclSender {
     }
 }
 
-impl<R: RadioDriver, D: DelayNs + Clone> ZclSender for ZigbeeDevice<R, D> {
+impl<M: Mac, D: DelayNs + Clone> ZclSender for ZigbeeDevice<M, D> {
     async fn send_zcl_unicast(
         &self,
         addressing: ZclUnicast,
