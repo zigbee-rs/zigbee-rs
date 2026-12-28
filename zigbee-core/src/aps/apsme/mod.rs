@@ -1412,7 +1412,7 @@ mod tests {
 #[cfg(test)]
 mod receive_path_tests {
     use core::future::Future;
-    use zigbee_mac::mlme::Mlme;
+    use zigbee_mac::mlme::SoftMac;
     use zigbee_mac::mock::MockRadio;
 
     use zigbee_mac::Address;
@@ -1462,7 +1462,7 @@ mod receive_path_tests {
         }
     }
 
-    fn setup() -> Nlme<Mlme<MockRadio>, NoDelay> {
+    fn setup() -> Nlme<SoftMac<MockRadio>, NoDelay> {
         nib::try_init();
         nib::reset();
         aib::try_init();
@@ -1480,7 +1480,7 @@ mod receive_path_tests {
         });
         nib::get_ref().update_active_key_seq_number(|value| *value = ACTIVE_KEY_SEQ);
 
-        let mlme = Mlme::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
+        let mlme = SoftMac::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
         Nlme::new(mlme, NoDelay)
     }
 

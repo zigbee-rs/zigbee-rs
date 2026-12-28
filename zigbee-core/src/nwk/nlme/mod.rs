@@ -49,8 +49,8 @@ use zigbee_mac::mlme::A_RESPONSE_WAIT_TIME;
 use zigbee_mac::mlme::Mac;
 use zigbee_mac::mlme::MacConfig;
 use zigbee_mac::mlme::MacError;
-use zigbee_mac::mlme::Mlme;
 use zigbee_mac::mlme::ScanType;
+use zigbee_mac::mlme::SoftMac;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 use zigbee_types::StorageVec;
@@ -2039,7 +2039,7 @@ mod tests {
         radio: MockRadio,
     ) -> (
         std::sync::MutexGuard<'static, ()>,
-        Nlme<Mlme<MockRadio>, YieldDelay>,
+        Nlme<SoftMac<MockRadio>, YieldDelay>,
     ) {
         let guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use crate::nwk::nib;
@@ -2051,7 +2051,7 @@ mod tests {
         // fields (no default) persist across tests in the global NIB,
         // so clear explicitly
         nib::get_ref().update_neighbor_table(|value| *value = StorageVec::new());
-        let mlme = Mlme::new(radio.with_ieee_address(0xa4c1_0000_0000_0001));
+        let mlme = SoftMac::new(radio.with_ieee_address(0xa4c1_0000_0000_0001));
         (guard, Nlme::new(mlme, YieldDelay))
     }
 
@@ -2771,7 +2771,7 @@ mod tests {
 
     /// Seed the global NIB with a joined-network state: parent neighbor,
     /// addresses, and NWK security material.
-    fn seed_joined_nib(nlme: &Nlme<Mlme<MockRadio>, YieldDelay>) {
+    fn seed_joined_nib(nlme: &Nlme<SoftMac<MockRadio>, YieldDelay>) {
         use zigbee_types::ByteArray;
 
         use crate::nwk::nib::NetworkSecurityMaterialDescriptor;

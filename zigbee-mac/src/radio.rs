@@ -1,8 +1,8 @@
-//! The radio interface the [`Mlme`] drives.
+//! The radio interface the [`SoftMac`] drives.
 //!
 //! PSDUs are passed without their FCS (7.2.1.8).
 //!
-//! [`Mlme`]: crate::mlme::Mlme
+//! [`SoftMac`]: crate::mlme::SoftMac
 use embedded_hal_async::delay::DelayNs;
 
 use crate::mlme::MacError;
@@ -86,11 +86,11 @@ impl Default for RadioConfig {
 ///
 /// Several tasks may wait at once.
 pub trait RxWaiter {
-    /// Resolves while the radio holds frames [`RadioDriver::try_receive`] has
+    /// Resolves while the radio holds frames [`Radio::try_receive`] has
     /// not yet taken.
     ///
     /// A spurious wake is allowed: the caller re-checks the queue with
-    /// [`RadioDriver::try_receive`] either way.
+    /// [`Radio::try_receive`] either way.
     async fn wait(&self);
 }
 
@@ -102,10 +102,10 @@ pub trait RandomSource {
 
 /// An IEEE 802.15.4 radio.
 ///
-/// Implementations need no locking; [`Mlme`] serialises access.
+/// Implementations need no locking; [`SoftMac`] serialises access.
 ///
-/// [`Mlme`]: crate::mlme::Mlme
-pub trait RadioDriver {
+/// [`SoftMac`]: crate::mlme::SoftMac
+pub trait Radio {
     /// The driver's error, convertible into [`MacError`].
     type Error: Into<MacError>;
 

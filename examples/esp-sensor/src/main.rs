@@ -46,7 +46,7 @@ use zigbee_cluster_library::sender::ZclReportTarget;
 use zigbee_cluster_library::sender::ZclSender;
 use zigbee_cluster_library::server::UnsupportedClusterResponder;
 use zigbee_cluster_library::types::integers::Int16;
-use zigbee_mac::esp::EspMlme;
+use zigbee_mac::esp::EspMac;
 use zigbee_mac::esp::Ieee802154Driver;
 use zigbee_mac::mlme::Mac;
 use zigbee_types::IeeeAddress;
@@ -139,7 +139,7 @@ type Handler = (
 );
 
 /// The running stack this application's tasks share.
-type Stack = zigbee::Stack<'static, EspMlme<'static>, Delay, Handler, ZigbeeFlash>;
+type Stack = zigbee::Stack<'static, EspMac<'static>, Delay, Handler, ZigbeeFlash>;
 
 static STACK: StaticCell<Stack> = StaticCell::new();
 
@@ -262,7 +262,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let ieee802154 = Ieee802154::new(peripherals.IEEE802154).expect("init 802.15.4 radio");
     // the stack programs the radio from the restored information base: on a
     // reboot while joined it resumes instead of re-commissioning
-    let mac = EspMlme::new(Ieee802154Driver::new(
+    let mac = EspMac::new(Ieee802154Driver::new(
         ieee802154,
         esp_radio::ieee802154::Config::default(),
     ));

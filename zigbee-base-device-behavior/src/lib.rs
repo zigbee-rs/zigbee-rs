@@ -68,7 +68,7 @@ use zigbee_core::zdo::ZigbeeDevice;
 use zigbee_core::zdp::discovery::NodeDescRsp;
 use zigbee_mac::mlme::Mac;
 use zigbee_mac::mlme::MacConfig;
-use zigbee_mac::mlme::Mlme;
+use zigbee_mac::mlme::SoftMac;
 use zigbee_types::ByteArray;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
@@ -536,8 +536,8 @@ mod tests {
         async fn delay_ns(&mut self, _ns: u32) {}
     }
 
-    fn make_device(device_type: LogicalType) -> ZigbeeDevice<Mlme<MockRadio>, NoopDelay> {
-        let mlme = Mlme::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
+    fn make_device(device_type: LogicalType) -> ZigbeeDevice<SoftMac<MockRadio>, NoopDelay> {
+        let mlme = SoftMac::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
         let nlme = Nlme::new(mlme, NoopDelay);
         let config = Config {
             device_type,
