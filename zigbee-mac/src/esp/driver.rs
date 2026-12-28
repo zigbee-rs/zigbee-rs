@@ -182,6 +182,10 @@ impl Radio for Ieee802154Driver<'_> {
         self.config.pan_id = config.pan_id;
         self.config.short_addr = config.short_address;
         self.config.promiscuous = config.promiscuous;
+        #[cfg(feature = "parent")]
+        {
+            self.config.coordinator = config.pan_coordinator;
+        }
         self.apply(config.rx_on_when_idle);
     }
 

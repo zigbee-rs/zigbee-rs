@@ -32,12 +32,18 @@ use ieee802154::mac::security::SecurityContext;
 use crate::frame;
 use crate::mlme::MacError;
 use crate::radio::AckRequest;
+#[cfg(feature = "parent")]
+use crate::radio::DeviceAddress;
+#[cfg(feature = "parent")]
+use crate::radio::ParentRadio;
 use crate::radio::Radio;
 use crate::radio::RadioConfig;
 use crate::radio::RandomSource;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
 use crate::radio::TxOutcome;
+#[cfg(feature = "parent")]
+use ieee802154::mac::command::CapabilityInformation;
 
 /// The default EUI-64 [`MockRadio`] reports.
 pub const MOCK_IEEE_ADDRESS: u64 = 0x0011_2233_4455_6677;
@@ -59,6 +65,10 @@ struct State {
     configs: Vec<RadioConfig>,
     ieee_address: Option<u64>,
     seq: u8,
+    #[cfg(feature = "parent")]
+    frame_pending: Vec<DeviceAddress>,
+    #[cfg(feature = "parent")]
+    now_us: u64,
 }
 
 /// A radio recording transmissions and replaying queued frames; clones share
@@ -161,6 +171,75 @@ impl MockRadio {
         buf.write_with(offset, content, ())
             .expect("mock association response body should encode");
         self.queue_psdu(buf[..*offset].to_vec());
+    }
+
+    /// Queues a MAC command frame for reception.
+    #[cfg(feature = "parent")]
+    pub fn queue_command(&self, from: Option<Address>, to: Option<Address>, command: Command) {
+        let header = Header {
+            frame_type: FrameType::MacCommand,
+            frame_pending: false,
+            ack_request: to.is_some_and(|to| !frame::is_broadcast(to)),
+            pan_id_compress: from.is_some() && to.is_some(),
+            seq_no_suppress: false,
+            ie_present: false,
+            version: FrameVersion::Ieee802154_2003,
+            seq: self.with_state(|s| {
+                s.seq = s.seq.wrapping_add(1);
+                s.seq
+            }),
+            destination: to,
+            source: from,
+            auxiliary_security_header: None,
+        };
+        let mut buf = [0u8; frame::MAX_PHY_PACKET_SIZE];
+        let offset = &mut 0;
+        buf.write_with(offset, header, &Some(&mut SecurityContext::no_security()))
+            .expect("mock command header should encode");
+        buf.write_with(offset, FrameContent::Command(command), ())
+            .expect("mock command body should encode");
+        self.queue_psdu(buf[..*offset].to_vec());
+    }
+
+    /// Queues a beacon request for reception (7.3.2.4).
+    #[cfg(feature = "parent")]
+    pub fn queue_beacon_request(&self) {
+        let broadcast = Address::Short(PanId::broadcast(), ShortAddress::broadcast());
+        self.queue_command(None, Some(broadcast), Command::BeaconRequest);
+    }
+
+    /// Queues an association request from `device` for reception (7.3.1.1).
+    #[cfg(feature = "parent")]
+    pub fn queue_association_request(
+        &self,
+        device: u64,
+        to: Address,
+        capabilities: CapabilityInformation,
+    ) {
+        let from = Address::Extended(PanId::broadcast(), ExtendedAddress(device));
+        self.queue_command(
+            Some(from),
+            Some(to),
+            Command::AssociationRequest(capabilities),
+        );
+    }
+
+    /// Queues a data request from `from` for reception (7.3.2.1).
+    #[cfg(feature = "parent")]
+    pub fn queue_data_request(&self, from: Address, to: Option<Address>) {
+        self.queue_command(Some(from), to, Command::DataRequest);
+    }
+
+    /// The devices whose data requests are acknowledged with frame pending.
+    #[cfg(feature = "parent")]
+    pub fn frame_pending(&self) -> Vec<DeviceAddress> {
+        self.with_state(|s| s.frame_pending.clone())
+    }
+
+    /// Moves the clock [`ParentRadio::now_us`] reports forward.
+    #[cfg(feature = "parent")]
+    pub fn advance_clock(&self, us: u64) {
+        self.with_state(|s| s.now_us += us);
     }
 
     /// All transmitted PSDUs, oldest first.
@@ -302,5 +381,22 @@ impl RxWaiter for MockRxWaiter {
         if self.0.with_state(|s| s.rx.is_empty()) {
             pending::<()>().await;
         }
+    }
+}
+
+#[cfg(feature = "parent")]
+impl ParentRadio for MockRadio {
+    fn set_frame_pending(&mut self, device: DeviceAddress, pending: bool) -> bool {
+        self.with_state(|s| {
+            s.frame_pending.retain(|&d| d != device);
+            if pending {
+                s.frame_pending.push(device);
+            }
+            true
+        })
+    }
+
+    fn now_us(&self) -> u64 {
+        self.with_state(|s| s.now_us)
     }
 }

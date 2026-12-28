@@ -22,6 +22,7 @@ application. The backend features pull in whatever their silicon's crates need.
 | Configuration | `MacConfig`, `ScanType`, `ScanResult`, `PanDescriptor`, `AssociationResponse` |
 | Addressing | `Address`, `ExtendedAddress`, `PanId`, `MacShortAddress`, re-exported from [`ieee802154`](https://crates.io/crates/ieee802154) |
 | Errors | `MacError` |
+| Parent | `ParentMac`, `ParentRadio` — behind the `parent` feature: what a router or coordinator adds (see below) |
 
 ## Radio backends
 
@@ -86,6 +87,24 @@ They share one `esp-radio` backed backend (`zigbee_mac::esp`), and the chip feat
 which chip the `esp-*` crates are built for. The features are mutually exclusive, and no backend is enabled by default.
 
 Implementing `Radio`, or `Mac` for a radio with its own MAC, is the only thing a new platform needs; nothing above this crate has to change.
+
+## Parent devices
+
+Routers and coordinators need more of the MAC than an end device: they answer beacon
+requests, let devices associate, and hold frames for children that sleep and poll. The
+additive `parent` feature adds that on top of the above:
+
+- `ParentMac: Mac` — MLME-START, `macAssociationPermit`, `macBeaconPayload`,
+  MLME-ASSOCIATE.indication and .response, MCPS-DATA with indirect transmission, and
+  MLME-COMM-STATUS. `SoftMac<R>` implements it for any `R: ParentRadio`.
+- `ParentRadio: Radio` — a per-device frame pending table for the acknowledgement to a
+  data request, and a monotonic clock for `macTransactionPersistenceTime`.
+
+`MockRadio` implements `ParentRadio`; no hardware backend does yet. The feature adds the
+parent's state to `SoftMac<R>` (indirect transactions, buffered indications, the beacon
+payload) and the code that serves them: on the ESP32-C6 `esp-sensor` example about 3 KB of RAM
+and 8 KB of flash, so an end-device firmware leaves it off. Note that any crate
+in the dependency graph that enables `parent` makes every `SoftMac<R>` carry it.
 
 ## 🏛️ License
 

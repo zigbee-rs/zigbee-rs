@@ -82,6 +82,7 @@ jobs:
         run: |
           cargo test --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log
           cargo test --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log,alloc
+          cargo test --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log,parent
 
   mac-backends:
     runs-on: ubuntu-latest
@@ -98,6 +99,7 @@ jobs:
           - { features: "esp32c6,defmt", target: riscv32imac-unknown-none-elf }
           - { features: "esp32c5,defmt", target: riscv32imac-unknown-none-elf }
           - { features: "esp32h2,defmt", target: riscv32imac-unknown-none-elf }
+          - { features: "esp32c6,defmt,parent", target: riscv32imac-unknown-none-elf }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -174,7 +176,7 @@ jobs:
           cargo llvm-cov clean --workspace
           cargo llvm-cov --workspace --features log,alloc,in-memory-nib,storage --lcov --output-path ./lcov.info
           cargo llvm-cov clean --manifest-path zigbee-mac/Cargo.toml
-          cargo llvm-cov --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log,alloc --ignore-filename-regex 'zigbee-(macros|types)/' --lcov --output-path ./lcov-mac.info
+          cargo llvm-cov --manifest-path zigbee-mac/Cargo.toml --no-default-features --features log,alloc,parent --ignore-filename-regex 'zigbee-(macros|types)/' --lcov --output-path ./lcov-mac.info
           cat ./lcov-mac.info >> ./lcov.info
 
       - name: remove full path from coverage

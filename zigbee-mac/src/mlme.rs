@@ -19,6 +19,8 @@ use zigbee_types::ByteArray;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 use zigbee_types::select;
+#[cfg(feature = "parent")]
+use zigbee_types::sync::SingleWaiterEvent;
 
 use crate::fair_mutex::FairMutex;
 use crate::fair_mutex::FairMutexGuard;
@@ -28,6 +30,21 @@ use crate::radio::Radio;
 use crate::radio::RadioConfig;
 use crate::radio::RandomSource;
 use crate::radio::RxWaiter;
+
+#[cfg(feature = "parent")]
+mod parent;
+#[cfg(feature = "parent")]
+pub use parent::MAX_BEACON_PAYLOAD_LENGTH;
+#[cfg(feature = "parent")]
+pub use parent::MAX_INDICATIONS;
+#[cfg(feature = "parent")]
+pub use parent::MAX_TRANSACTIONS;
+#[cfg(feature = "parent")]
+pub use parent::ParentIndication;
+#[cfg(feature = "parent")]
+pub use parent::ParentMac;
+#[cfg(feature = "parent")]
+pub use parent::TransactionStatus;
 
 pub const MAX_IEEE802154_CHANNELS: usize = 27;
 
@@ -191,6 +208,7 @@ pub enum ScanType {
     Orphan,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Error)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum MacError {
@@ -227,6 +245,15 @@ pub enum MacError {
     RadioLockTimeout,
     #[error("radio lock wait queue full (too many concurrent MAC operations)")]
     RadioLockQueueFull,
+    #[cfg(feature = "parent")]
+    #[error("no short address assigned")]
+    NoShortAddress,
+    #[cfg(feature = "parent")]
+    #[error("no room for another indirect transaction")]
+    TransactionOverflow,
+    #[cfg(feature = "parent")]
+    #[error("invalid parameter")]
+    InvalidParameter,
 }
 
 impl From<byte::Error> for MacError {
@@ -455,6 +482,8 @@ struct State<R: Radio> {
     seq: frame::SeqNumber,
     config: RadioConfig,
     applied: RadioConfig,
+    #[cfg(feature = "parent")]
+    parent: parent::ParentState<R>,
 }
 
 /// The MAC sub-layer as the network layer uses it: the MLME and MCPS
@@ -525,6 +554,8 @@ pub struct SoftMac<R: Radio> {
     rx: R::RxWaiter,
     random: R::Random,
     ieee_address: u64,
+    #[cfg(feature = "parent")]
+    indicated: SingleWaiterEvent,
 }
 
 impl<R: Radio> SoftMac<R> {
@@ -544,11 +575,15 @@ impl<R: Radio> SoftMac<R> {
                 seq: frame::SeqNumber::new(random.random_u32() as u8),
                 config,
                 applied: config,
+                #[cfg(feature = "parent")]
+                parent: parent::ParentState::new(random.random_u32() as u8),
             }),
             delay,
             rx,
             random,
             ieee_address,
+            #[cfg(feature = "parent")]
+            indicated: SingleWaiterEvent::new(),
         }
     }
 
@@ -575,7 +610,16 @@ impl<R: Radio> SoftMac<R> {
         loop {
             {
                 let mut state = self.queued_lock().await?;
-                if let Some(data) = state.try_recv_data(buf, frame::AddressFilter::accepts)? {
+                let data = state.try_recv_data(buf, frame::AddressFilter::accepts);
+                #[cfg(feature = "parent")]
+                {
+                    let responded = state.respond().await;
+                    if state.parent.has_indications() {
+                        self.indicated.signal();
+                    }
+                    responded?;
+                }
+                if let Some(data) = data? {
                     return Ok(DataIndication::new(data.len, data.lqi, data.src));
                 }
             }
@@ -773,9 +817,18 @@ impl<R: Radio> State<R> {
             else {
                 continue;
             };
-            if !accepts(&filter, decoded.header.destination) {
+            #[cfg(feature = "parent")]
+            let accepted = accepts(&filter, decoded.header.destination)
+                || self
+                    .parent
+                    .accepts_without_destination(&self.config, &decoded.header);
+            #[cfg(not(feature = "parent"))]
+            let accepted = accepts(&filter, decoded.header.destination);
+            if !accepted {
                 continue;
             }
+            #[cfg(feature = "parent")]
+            self.parent.note_command(&decoded);
             if let Some((len, lqi)) =
                 frame::copy_data_payload(&decoded.content, decoded.payload, meta.lqi, buf)
             {
@@ -893,6 +946,8 @@ impl<R: Radio> State<R> {
             // 7.3.1.1.2: the capability the request announces takes effect
             // with the association that announced it
             rx_on_when_idle: capabilities.idle_receive,
+            #[cfg(feature = "parent")]
+            pan_coordinator: false,
         };
         self.apply(self.listening());
 
@@ -1350,6 +1405,8 @@ mod tests {
                 short_address: Some(0x5678),
                 promiscuous: false,
                 rx_on_when_idle: false,
+                #[cfg(feature = "parent")]
+                pan_coordinator: false,
             }
         );
 
