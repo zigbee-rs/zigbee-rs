@@ -129,7 +129,30 @@ pub struct AssociationResponse {
     pub status: AssociationStatus,
 }
 
+/// A data frame delivered to this device, as MCPS-DATA.indication reports it
+/// (7.1.1.3).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DataIndication {
+    /// Payload bytes written into the caller's buffer.
+    pub len: usize,
+    /// Link quality of the frame (7.4.1.8).
+    pub lqi: u8,
+    /// Who sent the frame; `None` if the frame carries no source address.
+    #[cfg_attr(feature = "defmt", defmt(Debug2Format))]
+    pub src: Option<Address>,
+}
+
+impl DataIndication {
+    /// A frame of `len` payload bytes received from `src` at `lqi`.
+    pub const fn new(len: usize, lqi: u8, src: Option<Address>) -> Self {
+        Self { len, lqi, src }
+    }
+}
+
 /// A data frame an MLME-POLL retrieved from the coordinator (7.1.16.1).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PolledData {
@@ -137,9 +160,25 @@ pub struct PolledData {
     pub len: usize,
     /// Link quality of the frame (7.4.1.8).
     pub lqi: u8,
+    /// Who sent the frame; `None` if the frame carries no source address.
+    #[cfg_attr(feature = "defmt", defmt(Debug2Format))]
+    pub src: Option<Address>,
     /// The coordinator holds more data for this device, to be retrieved by
     /// another poll (7.2.1.1.3).
     pub frame_pending: bool,
+}
+
+impl PolledData {
+    /// A frame of `len` payload bytes retrieved from `src` at `lqi`, with the
+    /// coordinator's frame pending flag.
+    pub const fn new(len: usize, lqi: u8, src: Option<Address>, frame_pending: bool) -> Self {
+        Self {
+            len,
+            lqi,
+            src,
+            frame_pending,
+        }
+    }
 }
 
 #[repr(u8)]
@@ -238,6 +277,34 @@ pub struct PanDescriptor {
     pub link_quality: u8,
     pub security_use: bool,
     pub zigbee_beacon: ZigbeeBeacon,
+}
+
+impl PanDescriptor {
+    /// A descriptor for a beacon heard from `coord_address` (7.1.5.1.1).
+    ///
+    /// The addressing mode and PAN identifier are taken from `coord_address`.
+    pub fn new(
+        channel: u8,
+        coord_address: Address,
+        superframe_spec: SuperframeSpecification,
+        link_quality: u8,
+        security_use: bool,
+        zigbee_beacon: ZigbeeBeacon,
+    ) -> Self {
+        Self {
+            channel,
+            coord_addr_mode: match coord_address {
+                Address::Short(_, _) => 0x2,
+                Address::Extended(_, _) => 0x3,
+            },
+            coord_pan_id: coord_address.pan_id().0.into(),
+            coord_address,
+            superframe_spec,
+            link_quality,
+            security_use,
+            zigbee_beacon,
+        }
+    }
 }
 
 impl_byte! {
@@ -390,10 +457,68 @@ struct State<R: RadioDriver> {
     applied: RadioConfig,
 }
 
-/// The MAC sublayer management entity over a [`RadioDriver`].
+/// The MAC sub-layer as the network layer uses it: the MLME and MCPS
+/// primitives a Zigbee end device needs (IEEE 802.15.4-2003 7.1).
+///
+/// [`Mlme`] implements it over any [`RadioDriver`]. Implement it directly for
+/// a radio that runs its own 802.15.4 MAC, such as a MAC coprocessor.
 ///
 /// All methods take `&self`, so receive and transmit can run concurrently
 /// from separate tasks.
+pub trait Mac {
+    /// The device's IEEE (extended) address.
+    fn ieee_address(&self) -> IeeeAddress;
+
+    /// MLME-SET.request of the addressing attributes (7.4.2) and the
+    /// operating channel.
+    ///
+    /// The radio keeps filtering on the attributes it had when this fails.
+    async fn configure(&self, config: MacConfig) -> Result<(), MacError>;
+
+    /// MLME-SCAN.request (7.1.11); active scans only.
+    async fn scan_network(
+        &self,
+        ty: ScanType,
+        channels: Range<u8>,
+        duration: u8,
+    ) -> Result<ScanResult, MacError>;
+
+    /// MLME-ASSOCIATE.request, returning the association response (7.1.3).
+    async fn associate(
+        &self,
+        channel: u8,
+        dest: Address,
+        capabilities: CapabilityInformation,
+    ) -> Result<AssociationResponse, MacError>;
+
+    /// MLME-POLL.request, returning the received data (7.1.16.1).
+    ///
+    /// [`MacError::NoData`] if the coordinator has nothing pending,
+    /// [`MacError::NoAck`] if it is unreachable.
+    async fn poll_data(
+        &self,
+        coord_address: Address,
+        buf: &mut [u8],
+    ) -> Result<PolledData, MacError>;
+
+    /// Waits for the next data frame addressed to this device, also while
+    /// another operation is in progress.
+    async fn receive(&self, buf: &mut [u8]) -> Result<DataIndication, MacError>;
+
+    /// Transmits `payload` as the MSDU of a data frame.
+    async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError>;
+
+    /// A random `u32`, not necessarily cryptographic.
+    fn random_u32(&self) -> u32;
+
+    /// A random `u8`, not necessarily cryptographic.
+    fn random_u8(&self) -> u8 {
+        (self.random_u32() & 0xff) as u8
+    }
+}
+
+/// The [`Mac`] over a [`RadioDriver`]: builds and parses the frames itself
+/// and leaves the radio only transmit and receive.
 pub struct Mlme<R: RadioDriver> {
     state: FairMutex<State<R>>,
     delay: R::Delay,
@@ -446,34 +571,30 @@ impl<R: RadioDriver> Mlme<R> {
         })
     }
 
-    async fn receive_data(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
+    async fn receive_data(&self, buf: &mut [u8]) -> Result<DataIndication, MacError> {
         loop {
             {
                 let mut state = self.queued_lock().await?;
                 if let Some(data) = state.try_recv_data(buf, frame::AddressFilter::accepts)? {
-                    return Ok((data.len, data.lqi));
+                    return Ok(DataIndication::new(data.len, data.lqi, data.src));
                 }
             }
             self.rx.wait().await;
         }
     }
+}
 
-    /// The device's IEEE (extended) address.
-    pub fn ieee_address(&self) -> IeeeAddress {
+impl<R: RadioDriver> Mac for Mlme<R> {
+    fn ieee_address(&self) -> IeeeAddress {
         IeeeAddress(self.ieee_address)
     }
 
-    /// MLME-SET.request of the addressing attributes (7.4.2) and the
-    /// operating channel.
-    ///
-    /// The radio keeps filtering on the attributes it had when this fails.
-    pub async fn configure(&self, config: MacConfig) -> Result<(), MacError> {
+    async fn configure(&self, config: MacConfig) -> Result<(), MacError> {
         self.lock().await?.update_config(config);
         Ok(())
     }
 
-    /// MLME-SCAN.request (7.1.11); active scans only.
-    pub async fn scan_network(
+    async fn scan_network(
         &self,
         ty: ScanType,
         channels: Range<u8>,
@@ -485,8 +606,7 @@ impl<R: RadioDriver> Mlme<R> {
             .await
     }
 
-    /// MLME-ASSOCIATE.request, returning the association response (7.1.3).
-    pub async fn associate(
+    async fn associate(
         &self,
         channel: u8,
         dest: Address,
@@ -498,11 +618,7 @@ impl<R: RadioDriver> Mlme<R> {
             .await
     }
 
-    /// MLME-POLL.request, returning the received data (7.1.16.1).
-    ///
-    /// [`MacError::NoData`] if the coordinator has nothing pending,
-    /// [`MacError::NoAck`] if it is unreachable.
-    pub async fn poll_data(
+    async fn poll_data(
         &self,
         coord_address: Address,
         buf: &mut [u8],
@@ -510,27 +626,18 @@ impl<R: RadioDriver> Mlme<R> {
         self.lock().await?.poll_data(coord_address, buf).await
     }
 
-    /// Waits for the next data frame addressed to this device, however long
-    /// another operation holds the radio.
-    pub async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
-        let (len, lqi) = self.receive_data(buf).await?;
-        defmt_or_log::trace!("[MLME] rx data, len={}", len);
-        Ok((len, lqi))
+    async fn receive(&self, buf: &mut [u8]) -> Result<DataIndication, MacError> {
+        let indication = self.receive_data(buf).await?;
+        defmt_or_log::trace!("[MLME] rx data, len={}", indication.len);
+        Ok(indication)
     }
 
-    /// Transmits `payload` as the MSDU of a data frame.
-    pub async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
+    async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
         self.lock().await?.transmit_data(dest, payload).await
     }
 
-    /// A random `u32`, not necessarily cryptographic.
-    pub fn random_u32(&self) -> u32 {
+    fn random_u32(&self) -> u32 {
         self.random.random_u32()
-    }
-
-    /// A random `u8`, not necessarily cryptographic.
-    pub fn random_u8(&self) -> u8 {
-        (self.random_u32() & 0xff) as u8
     }
 }
 
@@ -641,11 +748,12 @@ impl<R: RadioDriver> State<R> {
                 }
                 frame::copy_data_payload(&decoded.content, decoded.payload, lqi, buf).map(
                     |(len, lqi)| {
-                        out = Some(PolledData {
+                        out = Some(PolledData::new(
                             len,
                             lqi,
-                            frame_pending: decoded.header.frame_pending,
-                        });
+                            decoded.header.source,
+                            decoded.header.frame_pending,
+                        ));
                     },
                 )
             })
@@ -671,11 +779,12 @@ impl<R: RadioDriver> State<R> {
             if let Some((len, lqi)) =
                 frame::copy_data_payload(&decoded.content, decoded.payload, meta.lqi, buf)
             {
-                return Ok(Some(PolledData {
+                return Ok(Some(PolledData::new(
                     len,
                     lqi,
-                    frame_pending: decoded.header.frame_pending,
-                }));
+                    decoded.header.source,
+                    decoded.header.frame_pending,
+                )));
             }
         }
         Ok(None)
@@ -1351,9 +1460,10 @@ mod tests {
         assert!(matches!(error, MacError::NoData), "got {error:?}");
 
         radio.queue_data_frame(COORD, Address::Short(PAN, MacShortAddress(US)), b"late");
-        let (len, _) = block_on(mlme.receive(&mut buf)).expect("the late frame should survive");
+        let indication = block_on(mlme.receive(&mut buf)).expect("the late frame should survive");
 
-        assert_eq!(&buf[..len], b"late");
+        assert_eq!(&buf[..indication.len], b"late");
+        assert_eq!(indication.src, Some(COORD));
     }
 
     fn descriptor(channel: u8) -> PanDescriptor {

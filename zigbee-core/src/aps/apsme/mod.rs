@@ -15,7 +15,7 @@ use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::Ordering;
 
-use zigbee_mac::radio::RadioDriver;
+use zigbee_mac::mlme::Mac;
 
 use basemgt::ApsmeAddGroupConfirm;
 use basemgt::ApsmeAddGroupRequest;
@@ -221,9 +221,9 @@ impl Apsme {
     // when aps_secure is true the frame is encrypted with the link key for
     // dest_ieee before handing it to the NWK layer, which always applies
     // network-key encryption on top
-    pub(crate) async fn send_command<R: RadioDriver, D: DelayNs + Clone>(
+    pub(crate) async fn send_command<M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         destination: ShortAddress,
         dest_ieee: IeeeAddress,
         command: Command,
@@ -262,9 +262,9 @@ impl Apsme {
     // poll the parent once (MLME-POLL, 3.6.6) and process the retrieved APS
     // frame; a data frame yields an APSDE-DATA.indication (2.2.4.1.3), a
     // command frame is handled internally (4.4) and yields Ok(None)
-    pub(crate) async fn poll_aps_frame<'a, R: RadioDriver, D: DelayNs + Clone>(
+    pub(crate) async fn poll_aps_frame<'a, M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         buf: &'a mut [u8],
     ) -> Result<Option<ApsdeSapIndication<'a>>, NetworkError> {
         let Some(nwk_data) = nlme.poll_nwk_frame(buf).await? else {
@@ -275,9 +275,9 @@ impl Apsme {
 
     // passively wait for the next inbound APS frame (rx-on-when-idle
     // devices) and process it like poll_aps_frame
-    pub(crate) async fn receive_aps_frame<'a, R: RadioDriver, D: DelayNs + Clone>(
+    pub(crate) async fn receive_aps_frame<'a, M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         buf: &'a mut [u8],
     ) -> Result<Option<ApsdeSapIndication<'a>>, NetworkError> {
         let Some(nwk_data) = nlme.receive_nwk_frame(buf).await? else {
@@ -288,9 +288,9 @@ impl Apsme {
 
     // process one inbound NWK data frame into an APSDE-DATA.indication
     // (2.2.4.1.3); APS command frames are handled internally (4.4)
-    async fn process_nwk_data<'a, R: RadioDriver, D: DelayNs + Clone>(
+    async fn process_nwk_data<'a, M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         mut nwk_data: crate::nwk::frame::DataFrame<'a>,
     ) -> Result<Option<ApsdeSapIndication<'a>>, NetworkError> {
         let src_short = nwk_data.header.source.0;
@@ -402,9 +402,9 @@ impl Apsme {
     // whether a frame received from `src` came from the Trust Center; the
     // Switch-Key command carries no source address (4.4.10.5), so it is
     // identified by the NWK source of the frame it arrived in
-    fn is_trust_center<R: RadioDriver, D: DelayNs + Clone>(
+    fn is_trust_center<M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         aib: &Aib,
         src: u16,
     ) -> bool {
@@ -566,9 +566,9 @@ impl Apsme {
 
     // send a unicast APS data frame to a specific destination (2.2.5.1),
     // without requesting an acknowledgement
-    pub(crate) async fn unicast_data<R: RadioDriver, D: DelayNs + Clone>(
+    pub(crate) async fn unicast_data<M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         destination: ShortAddress,
         dst_endpoint: u8,
         cluster_id: u16,
@@ -597,9 +597,9 @@ impl Apsme {
     /// The frame is encoded once, so every attempt carries the same APS
     /// counter — which is what both the acknowledgement matching rule and the
     /// receiver's duplicate rejection rely on.
-    pub(crate) async fn unicast_data_acked<R: RadioDriver, D: DelayNs + Clone>(
+    pub(crate) async fn unicast_data_acked<M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         destination: ShortAddress,
         dst_endpoint: u8,
         cluster_id: u16,
@@ -652,9 +652,9 @@ impl Apsme {
         result
     }
 
-    async fn wait_for_ack<R: RadioDriver, D: DelayNs + Clone>(
+    async fn wait_for_ack<M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         slot: usize,
         delay: &mut impl DelayNs,
     ) -> bool {
@@ -710,9 +710,9 @@ impl Apsme {
     /// The acknowledgement echoes the cluster, profile and APS counter of the
     /// original frame and swaps its endpoints. It carries NWK security only —
     /// TODO: mirror the APS security of the frame being acknowledged.
-    async fn send_ack<R: RadioDriver, D: DelayNs + Clone>(
+    async fn send_ack<M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         destination: ShortAddress,
         header: &Header,
     ) -> Result<(), NetworkError> {
@@ -737,9 +737,9 @@ impl Apsme {
 
     // broadcast an APS data frame (2.2.5.1); nwk_broadcast is the NWK
     // broadcast address (e.g. 0xFFFD for RxOnWhenIdle devices)
-    pub(crate) async fn broadcast_data<R: RadioDriver, D: DelayNs + Clone>(
+    pub(crate) async fn broadcast_data<M: Mac, D: DelayNs + Clone>(
         &self,
-        nlme: &Nlme<R, D>,
+        nlme: &Nlme<M, D>,
         nwk_broadcast: ShortAddress,
         dst_endpoint: u8,
         cluster_id: u16,
@@ -1417,11 +1417,11 @@ mod receive_path_tests {
 
     use zigbee_mac::Address;
     use zigbee_mac::mlme::AssociationResponse;
+    use zigbee_mac::mlme::Mac;
     use zigbee_mac::mlme::MacConfig;
     use zigbee_mac::mlme::MacError;
     use zigbee_mac::mlme::ScanResult;
     use zigbee_mac::mlme::ScanType;
-    use zigbee_mac::radio::RadioDriver;
     use zigbee_types::ByteArray;
     use zigbee_types::IeeeAddress;
     use zigbee_types::ShortAddress;
@@ -1462,7 +1462,7 @@ mod receive_path_tests {
         }
     }
 
-    fn setup() -> Nlme<MockRadio, NoDelay> {
+    fn setup() -> Nlme<Mlme<MockRadio>, NoDelay> {
         nib::try_init();
         nib::reset();
         aib::try_init();
