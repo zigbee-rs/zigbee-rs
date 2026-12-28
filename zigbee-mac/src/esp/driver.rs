@@ -20,8 +20,8 @@ use zigbee_types::select;
 use crate::frame::FCS_LEN;
 use crate::mlme::MacError;
 use crate::radio::AckRequest;
+use crate::radio::Radio;
 use crate::radio::RadioConfig;
-use crate::radio::RadioDriver;
 use crate::radio::RandomSource;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
@@ -56,7 +56,7 @@ fn eui48_to_eui64(mac: [u8; 6]) -> u64 {
 }
 
 /// The 802.15.4 radio of an ESP32-C6, -H2 or -C5 as a
-/// [`RadioDriver`](crate::radio::RadioDriver).
+/// [`Radio`](crate::radio::Radio).
 pub struct Ieee802154Driver<'a> {
     driver: Ieee802154<'a>,
     config: Config,
@@ -66,7 +66,7 @@ pub struct Ieee802154Driver<'a> {
 
 impl<'a> Ieee802154Driver<'a> {
     /// Takes over the radio peripheral, configured by `config` until the
-    /// [`Mlme`](crate::mlme::Mlme) applies its own addressing and channel.
+    /// [`SoftMac`](crate::mlme::SoftMac) applies its own addressing and channel.
     pub fn new(ieee802154: Ieee802154<'a>, config: Config) -> Self {
         let mac_bytes: [u8; 6] = efuse::base_mac_address()
             .as_bytes()
@@ -155,7 +155,7 @@ impl<'a> Ieee802154Driver<'a> {
     }
 }
 
-impl RadioDriver for Ieee802154Driver<'_> {
+impl Radio for Ieee802154Driver<'_> {
     type Error = MacError;
     type Delay = embassy_time::Delay;
     type RxWaiter = RxPending;

@@ -24,8 +24,8 @@ use crate::fair_mutex::FairMutex;
 use crate::fair_mutex::FairMutexGuard;
 use crate::frame;
 use crate::radio::AckRequest;
+use crate::radio::Radio;
 use crate::radio::RadioConfig;
-use crate::radio::RadioDriver;
 use crate::radio::RandomSource;
 use crate::radio::RxWaiter;
 
@@ -58,7 +58,7 @@ pub const A_MAX_FRAME_RETRIES: u8 = 3;
 /// a data request frame. See IEEE 802.15.4-2003 7.4.1 (aMaxFrameResponseTime).
 pub const A_MAX_FRAME_RESPONSE_TIME: u32 = 1220;
 
-/// MAC attributes the network layer programs (see [`Mlme::configure`]).
+/// MAC attributes the network layer programs (see [`SoftMac::configure`]).
 ///
 /// Every field is optional: `None` leaves that attribute as the implementation
 /// has it, so a caller only states what it actually knows.
@@ -449,7 +449,7 @@ const ASSOCIATE_POLL_RETRIES: u8 = 5;
 
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
-struct State<R: RadioDriver> {
+struct State<R: Radio> {
     radio: R,
     delay: R::Delay,
     seq: frame::SeqNumber,
@@ -460,7 +460,7 @@ struct State<R: RadioDriver> {
 /// The MAC sub-layer as the network layer uses it: the MLME and MCPS
 /// primitives a Zigbee end device needs (IEEE 802.15.4-2003 7.1).
 ///
-/// [`Mlme`] implements it over any [`RadioDriver`]. Implement it directly for
+/// [`SoftMac`] implements it over any [`Radio`]. Implement it directly for
 /// a radio that runs its own 802.15.4 MAC, such as a MAC coprocessor.
 ///
 /// All methods take `&self`, so receive and transmit can run concurrently
@@ -517,9 +517,9 @@ pub trait Mac {
     }
 }
 
-/// The [`Mac`] over a [`RadioDriver`]: builds and parses the frames itself
+/// The [`Mac`] over a [`Radio`]: builds and parses the frames itself
 /// and leaves the radio only transmit and receive.
-pub struct Mlme<R: RadioDriver> {
+pub struct SoftMac<R: Radio> {
     state: FairMutex<State<R>>,
     delay: R::Delay,
     rx: R::RxWaiter,
@@ -527,7 +527,7 @@ pub struct Mlme<R: RadioDriver> {
     ieee_address: u64,
 }
 
-impl<R: RadioDriver> Mlme<R> {
+impl<R: Radio> SoftMac<R> {
     /// Creates the MLME over an initialised radio.
     pub fn new(mut radio: R) -> Self {
         let ieee_address = radio.ieee_address();
@@ -584,7 +584,7 @@ impl<R: RadioDriver> Mlme<R> {
     }
 }
 
-impl<R: RadioDriver> Mac for Mlme<R> {
+impl<R: Radio> Mac for SoftMac<R> {
     fn ieee_address(&self) -> IeeeAddress {
         IeeeAddress(self.ieee_address)
     }
@@ -641,7 +641,7 @@ impl<R: RadioDriver> Mac for Mlme<R> {
     }
 }
 
-impl<R: RadioDriver> State<R> {
+impl<R: Radio> State<R> {
     fn source_address(&self, pan_id: PanId) -> Address {
         frame::source_address(
             pan_id,
@@ -1121,7 +1121,7 @@ mod tests {
     #[test]
     fn a_waiting_receive_does_not_hold_the_radio_against_a_transmit() {
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         let mut buf = [0u8; frame::MAX_PHY_PACKET_SIZE];
         let mut cx = Context::from_waker(Waker::noop());
 
@@ -1143,7 +1143,7 @@ mod tests {
     fn a_broadcast_does_not_wait_for_an_acknowledgement() {
         // 7.2.1.1.2
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         let dest = Address::Short(PAN, MacShortAddress(0xffff));
         block_on(mlme.transmit_data(dest, &[1, 2, 3])).unwrap();
 
@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn a_unicast_asks_for_an_acknowledgement() {
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         block_on(mlme.transmit_data(COORD, &[1, 2, 3])).unwrap();
 
         assert_eq!(
@@ -1169,7 +1169,7 @@ mod tests {
     fn an_unacknowledged_unicast_is_retransmitted_to_the_frame_retry_limit() {
         // 7.5.6.4
         let radio = MockRadio::silent();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         let error = block_on(mlme.transmit_data(COORD, &[1, 2, 3])).unwrap_err();
 
         assert!(matches!(error, MacError::NoAck), "got {error:?}");
@@ -1184,7 +1184,7 @@ mod tests {
     fn a_poll_gives_up_without_listening_when_frame_pending_is_clear() {
         // 7.5.6.3
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         let mut buf = [0u8; 64];
         let error = block_on(mlme.poll_data(COORD, &mut buf)).unwrap_err();
 
@@ -1200,7 +1200,7 @@ mod tests {
     fn an_association_resends_the_request_when_it_goes_unacknowledged() {
         // 7.5.3.1
         let radio = MockRadio::silent();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         let error = block_on(mlme.associate(13, COORD, capabilities(false))).unwrap_err();
 
         assert!(matches!(error, MacError::NoData), "got {error:?}");
@@ -1232,7 +1232,7 @@ mod tests {
     fn a_poll_delivers_a_frame_already_queued_without_polling() {
         // a listening device's parent sends directly, frame pending stays clear
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         radio.queue_data_frame(
             COORD,
@@ -1252,7 +1252,7 @@ mod tests {
     #[test]
     fn a_poll_listens_and_then_restores_the_standing_configuration() {
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678)))).unwrap();
         let standing = radio.config();
 
@@ -1273,7 +1273,7 @@ mod tests {
             acked: true,
             frame_pending: true,
         }]);
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         let us = Address::Short(PAN, MacShortAddress(US));
         radio.queue_data_frame(
@@ -1296,7 +1296,7 @@ mod tests {
             acked: true,
             frame_pending: true,
         }]);
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         radio.queue_association_response(
             COORD,
@@ -1321,7 +1321,7 @@ mod tests {
     fn a_poll_reports_data_the_coordinator_still_holds() {
         // 7.2.1.1.3
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         let us = Address::Short(PAN, MacShortAddress(US));
         radio.queue_data_frame_with_more_pending(COORD, us, b"first");
@@ -1338,7 +1338,7 @@ mod tests {
     fn configure_merges_into_the_standing_configuration() {
         // 7.4.2
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
 
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(0x5678)))).unwrap();
 
@@ -1372,7 +1372,7 @@ mod tests {
             acked: true,
             frame_pending: true,
         }]);
-        let mlme = Mlme::new(radio);
+        let mlme = SoftMac::new(radio);
         let mut cx = Context::from_waker(Waker::noop());
         let mut buf = [0u8; 64];
 
@@ -1403,7 +1403,7 @@ mod tests {
         // 7.3.1.1.2: no second configure stands between the association and
         // the caller's confirm
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         radio.queue_association_response(
             COORD,
             ExtendedAddress(MOCK_IEEE_ADDRESS),
@@ -1430,7 +1430,7 @@ mod tests {
         // 7.5.6.2; the mock radio has no address filter, and neither need a
         // real one
         let radio = MockRadio::acking();
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         radio.queue_association_response(
             COORD,
             ExtendedAddress(MOCK_IEEE_ADDRESS ^ 0xff),
@@ -1452,7 +1452,7 @@ mod tests {
             acked: true,
             frame_pending: true,
         }]);
-        let mlme = Mlme::new(radio.clone());
+        let mlme = SoftMac::new(radio.clone());
         block_on(mlme.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         let mut buf = [0u8; 64];
 

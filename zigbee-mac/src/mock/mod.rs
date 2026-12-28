@@ -1,4 +1,4 @@
-//! A [`RadioDriver`] for tests, with no radio under it.
+//! A [`Radio`] for tests, with no radio under it.
 extern crate std;
 
 use std::sync::Arc;
@@ -32,8 +32,8 @@ use ieee802154::mac::security::SecurityContext;
 use crate::frame;
 use crate::mlme::MacError;
 use crate::radio::AckRequest;
+use crate::radio::Radio;
 use crate::radio::RadioConfig;
-use crate::radio::RadioDriver;
 use crate::radio::RandomSource;
 use crate::radio::RxMeta;
 use crate::radio::RxWaiter;
@@ -93,7 +93,7 @@ impl MockRadio {
     }
 
     /// Reports `address` as the EUI-64; set before
-    /// [`Mlme::new`](crate::mlme::Mlme::new).
+    /// [`SoftMac::new`](crate::mlme::SoftMac::new).
     pub fn with_ieee_address(self, address: u64) -> Self {
         self.with_state(|s| s.ieee_address = Some(address));
         self
@@ -233,7 +233,7 @@ impl DelayNs for MockDelay {
     }
 }
 
-impl RadioDriver for MockRadio {
+impl Radio for MockRadio {
     type Error = MacError;
     type Delay = MockDelay;
     type RxWaiter = MockRxWaiter;

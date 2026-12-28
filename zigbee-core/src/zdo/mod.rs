@@ -8,7 +8,7 @@ use byte::TryWrite;
 use config::Config;
 use embedded_hal_async::delay::DelayNs;
 use zigbee_mac::mlme::Mac;
-use zigbee_mac::mlme::Mlme;
+use zigbee_mac::mlme::SoftMac;
 use zigbee_types::IeeeAddress;
 use zigbee_types::ShortAddress;
 
@@ -1195,8 +1195,8 @@ mod tests {
         }
     }
 
-    fn make_device(logical_type: LogicalType) -> ZigbeeDevice<Mlme<MockRadio>, NoDelay> {
-        let mlme = Mlme::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
+    fn make_device(logical_type: LogicalType) -> ZigbeeDevice<SoftMac<MockRadio>, NoDelay> {
+        let mlme = SoftMac::new(MockRadio::acking().with_ieee_address(0xa4c1_0000_0000_0001));
         let nlme = Nlme::new(mlme, NoDelay);
         let config = Config {
             device_type: logical_type,

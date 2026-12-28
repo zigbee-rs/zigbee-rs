@@ -4,8 +4,8 @@ This crate contains the required MAC layer primitives of the IEEE 802.15.4 stand
 
 The `Mac` trait is the seam between the stack and the MAC sub-layer: everything above it
 is generic over the implementation, so the stack itself stays free of any chip or
-vendor dependency. Most radios implement the smaller `RadioDriver` and get `Mac` from
-`Mlme<R>`.
+vendor dependency. Most radios implement the smaller `Radio` and get `Mac` from
+`SoftMac<R>`.
 
 It also keeps the crate free of a framework. The state machine's only platform dependency is
 `critical-section`, which every embedded framework implements; the timer comes from the
@@ -17,17 +17,17 @@ application. The backend features pull in whatever their silicon's crates need.
 | Area | Items |
 |------|-------|
 | MAC | `Mac` — the MLME and MCPS primitives the NWK layer uses: scan, associate, poll, transmit and receive |
-| MLME | `Mlme<R>` — implements `Mac` as one state machine over any `RadioDriver` |
-| Radio | `RadioDriver` — what a radio must do: transmit and receive PSDUs, set the filter |
+| Software MAC | `SoftMac<R>` — implements `Mac` as one state machine over any `Radio` |
+| Radio | `Radio` — what a radio must do: transmit and receive PSDUs, set the filter |
 | Configuration | `MacConfig`, `ScanType`, `ScanResult`, `PanDescriptor`, `AssociationResponse` |
 | Addressing | `Address`, `ExtendedAddress`, `PanId`, `MacShortAddress`, re-exported from [`ieee802154`](https://crates.io/crates/ieee802154) |
 | Errors | `MacError` |
 
 ## Radio backends
 
-The MAC is split in two. `Mlme<R>` holds everything the standard dictates — frame layouts,
+The MAC is split in two. `SoftMac<R>` holds everything the standard dictates — frame layouts,
 retry counts, the order of a poll and its listen, which timeout applies where — once, for
-every radio. Below it, a `RadioDriver` does only what its silicon requires:
+every radio. Below it, a `Radio` does only what its silicon requires:
 transmit and receive PSDUs, and set the hardware address filter. Adding a radio does not touch
 the protocol logic, and `zigbee-core` never learns which radio it is running on.
 
@@ -36,7 +36,7 @@ the protocol logic, and `zigbee-core` never learns which radio it is running on.
 | ESP32-C6 | `esp32c6` | available, hardware-tested |
 | ESP32-H2 | `esp32h2` | available, hardware-tested |
 | ESP32-C5 | `esp32c5` | available, compile-tested only |
-| any other radio | — | implement `RadioDriver` |
+| any other radio | — | implement `Radio` |
 | a radio with its own MAC | — | implement `Mac` |
 
 ### Another radio
@@ -51,14 +51,14 @@ zigbee-mac = "0.1"   # no backend feature
 ```
 
 ```rust
-use zigbee_mac::mlme::Mlme;
+use zigbee_mac::mlme::SoftMac;
 use zigbee_mac::radio::{
-    AckRequest, RadioConfig, RadioDriver, RandomSource, RxMeta, RxWaiter, TxOutcome,
+    AckRequest, RadioConfig, Radio, RandomSource, RxMeta, RxWaiter, TxOutcome,
 };
 
 struct MyRadio { /* ... */ }
 
-impl RadioDriver for MyRadio {
+impl Radio for MyRadio {
     type Error = MyError;   // needs `impl From<MyError> for MacError`, or map onto
                             // `MacError::Radio("my-radio")`
     type Delay = MyDelay;   // any `embedded_hal_async::delay::DelayNs`; the MAC
@@ -70,22 +70,22 @@ impl RadioDriver for MyRadio {
 }
 
 // `zigbee::Stack` is generic over the `Mac` and holds it
-let mlme = Mlme::new(MyRadio::new(/* ... */));
+let mlme = SoftMac::new(MyRadio::new(/* ... */));
 ```
 
 The crate ships such a driver behind its `mock` feature — `MockRadio` implements
-`RadioDriver` with no backend feature enabled and drives the state machine on the host, in this
+`Radio` with no backend feature enabled and drives the state machine on the host, in this
 crate's tests and in the stack's — so this path is covered by CI rather than merely
 documented.
 
 A radio that runs the 802.15.4 MAC itself, such as a MAC coprocessor that takes
-MLME and MCPS requests, implements `Mac` instead and leaves `Mlme<R>` out.
+MLME and MCPS requests, implements `Mac` instead and leaves `SoftMac<R>` out.
 
 These three are the only Espressif SoCs with an 802.15.4 radio.
 They share one `esp-radio` backed backend (`zigbee_mac::esp`), and the chip feature only selects
 which chip the `esp-*` crates are built for. The features are mutually exclusive, and no backend is enabled by default.
 
-Implementing `RadioDriver`, or `Mac` for a radio with its own MAC, is the only thing a new platform needs; nothing above this crate has to change.
+Implementing `Radio`, or `Mac` for a radio with its own MAC, is the only thing a new platform needs; nothing above this crate has to change.
 
 ## 🏛️ License
 
