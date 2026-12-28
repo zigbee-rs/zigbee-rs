@@ -129,7 +129,30 @@ pub struct AssociationResponse {
     pub status: AssociationStatus,
 }
 
+/// A data frame delivered to this device, as MCPS-DATA.indication reports it
+/// (7.1.1.3).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DataIndication {
+    /// Payload bytes written into the caller's buffer.
+    pub len: usize,
+    /// Link quality of the frame (7.4.1.8).
+    pub lqi: u8,
+    /// Who sent the frame; `None` if the frame carries no source address.
+    #[cfg_attr(feature = "defmt", defmt(Debug2Format))]
+    pub src: Option<Address>,
+}
+
+impl DataIndication {
+    /// A frame of `len` payload bytes received from `src` at `lqi`.
+    pub const fn new(len: usize, lqi: u8, src: Option<Address>) -> Self {
+        Self { len, lqi, src }
+    }
+}
+
 /// A data frame an MLME-POLL retrieved from the coordinator (7.1.16.1).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PolledData {
@@ -137,9 +160,25 @@ pub struct PolledData {
     pub len: usize,
     /// Link quality of the frame (7.4.1.8).
     pub lqi: u8,
+    /// Who sent the frame; `None` if the frame carries no source address.
+    #[cfg_attr(feature = "defmt", defmt(Debug2Format))]
+    pub src: Option<Address>,
     /// The coordinator holds more data for this device, to be retrieved by
     /// another poll (7.2.1.1.3).
     pub frame_pending: bool,
+}
+
+impl PolledData {
+    /// A frame of `len` payload bytes retrieved from `src` at `lqi`, with the
+    /// coordinator's frame pending flag.
+    pub const fn new(len: usize, lqi: u8, src: Option<Address>, frame_pending: bool) -> Self {
+        Self {
+            len,
+            lqi,
+            src,
+            frame_pending,
+        }
+    }
 }
 
 #[repr(u8)]
@@ -464,7 +503,7 @@ pub trait Mac {
 
     /// Waits for the next data frame addressed to this device, also while
     /// another operation is in progress.
-    async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError>;
+    async fn receive(&self, buf: &mut [u8]) -> Result<DataIndication, MacError>;
 
     /// Transmits `payload` as the MSDU of a data frame.
     async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError>;
@@ -532,12 +571,12 @@ impl<R: RadioDriver> Mlme<R> {
         })
     }
 
-    async fn receive_data(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
+    async fn receive_data(&self, buf: &mut [u8]) -> Result<DataIndication, MacError> {
         loop {
             {
                 let mut state = self.queued_lock().await?;
                 if let Some(data) = state.try_recv_data(buf, frame::AddressFilter::accepts)? {
-                    return Ok((data.len, data.lqi));
+                    return Ok(DataIndication::new(data.len, data.lqi, data.src));
                 }
             }
             self.rx.wait().await;
@@ -587,10 +626,10 @@ impl<R: RadioDriver> Mac for Mlme<R> {
         self.lock().await?.poll_data(coord_address, buf).await
     }
 
-    async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
-        let (len, lqi) = self.receive_data(buf).await?;
-        defmt_or_log::trace!("[MLME] rx data, len={}", len);
-        Ok((len, lqi))
+    async fn receive(&self, buf: &mut [u8]) -> Result<DataIndication, MacError> {
+        let indication = self.receive_data(buf).await?;
+        defmt_or_log::trace!("[MLME] rx data, len={}", indication.len);
+        Ok(indication)
     }
 
     async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
@@ -709,11 +748,12 @@ impl<R: RadioDriver> State<R> {
                 }
                 frame::copy_data_payload(&decoded.content, decoded.payload, lqi, buf).map(
                     |(len, lqi)| {
-                        out = Some(PolledData {
+                        out = Some(PolledData::new(
                             len,
                             lqi,
-                            frame_pending: decoded.header.frame_pending,
-                        });
+                            decoded.header.source,
+                            decoded.header.frame_pending,
+                        ));
                     },
                 )
             })
@@ -739,11 +779,12 @@ impl<R: RadioDriver> State<R> {
             if let Some((len, lqi)) =
                 frame::copy_data_payload(&decoded.content, decoded.payload, meta.lqi, buf)
             {
-                return Ok(Some(PolledData {
+                return Ok(Some(PolledData::new(
                     len,
                     lqi,
-                    frame_pending: decoded.header.frame_pending,
-                }));
+                    decoded.header.source,
+                    decoded.header.frame_pending,
+                )));
             }
         }
         Ok(None)
@@ -1419,9 +1460,10 @@ mod tests {
         assert!(matches!(error, MacError::NoData), "got {error:?}");
 
         radio.queue_data_frame(COORD, Address::Short(PAN, MacShortAddress(US)), b"late");
-        let (len, _) = block_on(mlme.receive(&mut buf)).expect("the late frame should survive");
+        let indication = block_on(mlme.receive(&mut buf)).expect("the late frame should survive");
 
-        assert_eq!(&buf[..len], b"late");
+        assert_eq!(&buf[..indication.len], b"late");
+        assert_eq!(indication.src, Some(COORD));
     }
 
     fn descriptor(channel: u8) -> PanDescriptor {

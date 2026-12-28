@@ -1009,8 +1009,9 @@ where
         &self,
         buf: &'a mut [u8],
     ) -> Result<Option<NwkDataFrame<'a>>, NetworkError> {
-        let (len, _lqi) = self.mac.receive(buf).await?;
-        self.process_received_nwk_frame(&mut buf[..len]).await
+        let indication = self.mac.receive(buf).await?;
+        self.process_received_nwk_frame(&mut buf[..indication.len])
+            .await
     }
 
     /// Decrypt one inbound NWK frame and hand NWK commands to the NWK layer.
