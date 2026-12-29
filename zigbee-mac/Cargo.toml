@@ -43,7 +43,6 @@ default = ["log"]
 alloc = ["defmt?/alloc"]
 mock = ["critical-section/std"]
 log = ["dep:log"]
-parent = []
 defmt = ["dep:defmt", "defmt-or-log/defmt", "heapless/defmt", "zigbee-types/defmt"]
 
 esp = [

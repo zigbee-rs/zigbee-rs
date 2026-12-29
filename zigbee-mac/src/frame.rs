@@ -8,13 +8,9 @@ use ieee802154::mac::Header;
 use ieee802154::mac::PanId;
 use ieee802154::mac::ShortAddress;
 use ieee802154::mac::beacon::Beacon;
-#[cfg(feature = "parent")]
 use ieee802154::mac::beacon::GuaranteedTimeSlotInformation;
-#[cfg(feature = "parent")]
 use ieee802154::mac::beacon::PendingAddress;
-#[cfg(feature = "parent")]
 use ieee802154::mac::beacon::SuperframeSpecification;
-#[cfg(feature = "parent")]
 use ieee802154::mac::command::AssociationStatus;
 use ieee802154::mac::command::CapabilityInformation;
 use ieee802154::mac::command::Command;
@@ -197,7 +193,6 @@ pub(crate) fn data(
     Ok(hdr_len + payload.len())
 }
 
-#[cfg(feature = "parent")]
 pub(crate) fn beacon(
     bsn: u8,
     source: Address,
@@ -236,7 +231,6 @@ pub(crate) fn beacon(
 }
 
 // 7.3.1.2
-#[cfg(feature = "parent")]
 pub(crate) fn association_response(
     seq: u8,
     pan_id: PanId,

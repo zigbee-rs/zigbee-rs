@@ -22,7 +22,7 @@ application. The backend features pull in whatever their silicon's crates need.
 | Configuration | `MacConfig`, `ScanType`, `ScanResult`, `PanDescriptor`, `AssociationResponse` |
 | Addressing | `Address`, `ExtendedAddress`, `PanId`, `MacShortAddress`, re-exported from [`ieee802154`](https://crates.io/crates/ieee802154) |
 | Errors | `MacError` |
-| Parent | `ParentMac`, `ParentRadio` — behind the `parent` feature: what a router or coordinator adds (see below) |
+| Parent | `ParentMac`, `ParentRadio` — what a router or coordinator adds (see below) |
 
 ## Radio backends
 
@@ -91,20 +91,18 @@ Implementing `Radio`, or `Mac` for a radio with its own MAC, is the only thing a
 ## Parent devices
 
 Routers and coordinators need more of the MAC than an end device: they answer beacon
-requests, let devices associate, and hold frames for children that sleep and poll. The
-additive `parent` feature adds that on top of the above:
+requests, let devices associate, and hold frames for children that sleep and poll. The role
+is part of the type, `SoftMac<R, P = EndDevice>`:
 
-- `ParentMac: Mac` — MLME-START, `macAssociationPermit`, `macBeaconPayload`,
-  MLME-ASSOCIATE.indication and .response, MCPS-DATA with indirect transmission, and
-  MLME-COMM-STATUS. `SoftMac<R>` implements it for any `R: ParentRadio`.
-- `ParentRadio: Radio` — a per-device frame pending table for the acknowledgement to a
-  data request, and a monotonic clock for `macTransactionPersistenceTime`.
+- `SoftMac::new(radio)` is an end device and implements `Mac`.
+- `SoftMac::new_parent(radio)` is a `SoftMac<R, Parent>` and also implements `ParentMac`:
+  MLME-START, `macAssociationPermit`, `macBeaconPayload`, MLME-ASSOCIATE.indication and
+  .response, MCPS-DATA with indirect transmission, and MLME-COMM-STATUS. It needs an
+  `R: ParentRadio`, which adds a per-device frame pending table for the acknowledgement to a
+  data request, PAN coordinator filtering and a monotonic clock.
 
-`MockRadio` implements `ParentRadio`; no hardware backend does yet. The feature adds the
-parent's state to `SoftMac<R>` (indirect transactions, buffered indications, the beacon
-payload) and the code that serves them: on the ESP32-C6 `esp-sensor` example about 3 KB of RAM
-and 8 KB of flash, so an end-device firmware leaves it off. Note that any crate
-in the dependency graph that enables `parent` makes every `SoftMac<R>` carry it.
+An end device carries none of the parent's state or code. `MockRadio` implements
+`ParentRadio`; no hardware backend does yet.
 
 ## 🏛️ License
 

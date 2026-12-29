@@ -20,18 +20,23 @@ use ieee802154::mac::beacon::SuperframeSpecification;
 use ieee802154::mac::command::AssociationStatus;
 use ieee802154::mac::command::CapabilityInformation;
 use ieee802154::mac::command::Command;
+use thiserror::Error;
 use zigbee_types::select;
+use zigbee_types::sync::SingleWaiterEvent;
 
 use super::A_BASE_SUPER_FRAME_DURATION;
+use super::DataIndication;
 use super::Mac;
 use super::MacError;
 use super::SoftMac;
 use super::State;
+use super::role::Role;
+use super::role::sealed::Sealed;
 use crate::frame;
 use crate::radio::DeviceAddress;
 use crate::radio::ParentRadio;
-use crate::radio::Radio;
-use crate::radio::RadioConfig;
+use crate::radio::RandomSource;
+use crate::radio::RxWaiter;
 
 /// Indirect transactions held at once, across all children.
 pub const MAX_TRANSACTIONS: usize = 8;
@@ -52,6 +57,25 @@ const TRANSACTION_PERSISTENCE_US: u64 = 0x01f4 * A_BASE_SUPER_FRAME_DURATION as 
 const SHORT_ADDRESS_NONE: u16 = 0xffff;
 
 const SHORT_ADDRESS_EXTENDED_ONLY: u16 = 0xfffe;
+
+/// Why a [`ParentMac`] request failed.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ParentError {
+    /// The MAC sub-layer failed.
+    #[error(transparent)]
+    Mac(#[from] MacError),
+    /// MLME-START needs a short address (7.1.14.1.3).
+    #[error("no short address assigned")]
+    NoShortAddress,
+    /// No room for another indirect transaction (7.5.5).
+    #[error("no room for another indirect transaction")]
+    TransactionOverflow,
+    /// A parameter is out of range.
+    #[error("invalid parameter")]
+    InvalidParameter,
+}
 
 /// The result of an indirect transaction (7.1.12.1.1).
 #[non_exhaustive]
@@ -109,14 +133,14 @@ pub trait ParentMac: Mac {
     ///
     /// Needs a short address; `pan_coordinator` marks this device as the PAN
     /// coordinator.
-    async fn start(&self, pan_coordinator: bool) -> Result<(), MacError>;
+    async fn start(&self, pan_coordinator: bool) -> Result<(), ParentError>;
 
     /// MLME-SET.request of `macAssociationPermit` (7.4.2).
-    async fn set_association_permit(&self, permit: bool) -> Result<(), MacError>;
+    async fn set_association_permit(&self, permit: bool) -> Result<(), ParentError>;
 
     /// MLME-SET.request of `macBeaconPayload` (7.4.2), at most
     /// [`MAX_BEACON_PAYLOAD_LENGTH`] bytes.
-    async fn set_beacon_payload(&self, payload: &[u8]) -> Result<(), MacError>;
+    async fn set_beacon_payload(&self, payload: &[u8]) -> Result<(), ParentError>;
 
     /// MLME-ASSOCIATE.response (7.1.3.3), held until the device polls for it.
     ///
@@ -126,7 +150,7 @@ pub trait ParentMac: Mac {
         device: ExtendedAddress,
         short_address: MacShortAddress,
         status: AssociationStatus,
-    ) -> Result<(), MacError>;
+    ) -> Result<(), ParentError>;
 
     /// MCPS-DATA.request with indirect transmission (7.1.1.1): `payload` is
     /// held until `dest` polls for it.
@@ -137,13 +161,13 @@ pub trait ParentMac: Mac {
         dest: Address,
         payload: &[u8],
         handle: u8,
-    ) -> Result<(), MacError>;
+    ) -> Result<(), ParentError>;
 
     /// Waits for the next indication; call it from one task only.
     ///
     /// Transactions nobody polled for are reported as expired while a task
     /// awaits this.
-    async fn next_indication(&self) -> Result<ParentIndication, MacError>;
+    async fn next_indication(&self) -> Result<ParentIndication, ParentError>;
 }
 
 #[derive(Clone, Copy)]
@@ -172,32 +196,11 @@ impl Transaction {
     }
 }
 
-// the rx path is generic over any radio, so start() hands it the parent radio's
-// operations; `None` until then
-struct Hooks<R> {
-    set_frame_pending: fn(&mut R, DeviceAddress, bool) -> bool,
-    now_us: fn(&R) -> u64,
-}
-
-impl<R> Clone for Hooks<R> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<R> Copy for Hooks<R> {}
-
-impl<R: ParentRadio> Hooks<R> {
-    fn new() -> Self {
-        Self {
-            set_frame_pending: R::set_frame_pending,
-            now_us: R::now_us,
-        }
-    }
-}
-
-pub(super) struct ParentState<R> {
-    hooks: Option<Hooks<R>>,
+/// A router or coordinator: [`ParentMac`] on top of [`Mac`].
+///
+/// Create one with [`SoftMac::new_parent`].
+pub struct Parent {
+    started: bool,
     pan_coordinator: bool,
     association_permit: bool,
     beacon_payload: Vec<u8, MAX_BEACON_PAYLOAD_LENGTH>,
@@ -208,10 +211,10 @@ pub(super) struct ParentState<R> {
     owed_polls: Vec<DeviceAddress, MAX_OWED_POLLS>,
 }
 
-impl<R> ParentState<R> {
-    pub(super) fn new(bsn: u8) -> Self {
+impl Parent {
+    fn new(bsn: u8) -> Self {
         Self {
-            hooks: None,
+            started: false,
             pan_coordinator: false,
             association_permit: false,
             beacon_payload: Vec::new(),
@@ -223,8 +226,29 @@ impl<R> ParentState<R> {
         }
     }
 
-    pub(super) fn note_command(&mut self, decoded: &Frame<'_>) {
-        if self.hooks.is_none() {
+    fn indicate(&mut self, indication: ParentIndication) {
+        if self.indications.push_back(indication).is_err() {
+            defmt_or_log::warn!("[MAC] indication queue full, dropping {:?}", indication);
+        }
+    }
+
+    fn superframe(&self) -> SuperframeSpecification {
+        SuperframeSpecification {
+            beacon_order: BeaconOrder::OnDemand,
+            superframe_order: SuperframeOrder::Inactive,
+            final_cap_slot: 15,
+            battery_life_extension: false,
+            pan_coordinator: self.pan_coordinator,
+            association_permit: self.association_permit,
+        }
+    }
+
+    fn holds_for(&self, device: DeviceAddress) -> bool {
+        self.transactions.iter().any(|t| t.dest == device)
+    }
+
+    fn note_command(&mut self, decoded: &Frame<'_>) {
+        if !self.started {
             return;
         }
         let FrameContent::Command(command) = &decoded.content else {
@@ -253,58 +277,67 @@ impl<R> ParentState<R> {
             _ => {}
         }
     }
+}
 
-    pub(super) fn has_indications(&self) -> bool {
-        !self.indications.is_empty()
+impl Sealed for Parent {}
+
+#[allow(private_interfaces)]
+impl<R: ParentRadio> Role<R> for Parent {
+    type Shared = SingleWaiterEvent;
+
+    fn note_command(state: &mut State<R, Self>, frame: &Frame<'_>) {
+        state.role.note_command(frame);
     }
 
     // 7.5.6.2: a frame without a destination addresses the pan coordinator
-    pub(super) fn accepts_without_destination(
-        &self,
-        config: &RadioConfig,
-        header: &Header,
-    ) -> bool {
-        self.hooks.is_some()
-            && config.pan_coordinator
+    fn accepts_without_destination(state: &State<R, Self>, header: &Header) -> bool {
+        state.role.started
+            && state.role.pan_coordinator
             && matches!(header.frame_type, FrameType::Data | FrameType::MacCommand)
             && header.destination.is_none()
             && header
                 .source
-                .is_some_and(|source| Some(source.pan_id().0) == config.pan_id)
+                .is_some_and(|source| Some(source.pan_id().0) == state.config.pan_id)
     }
 
-    fn indicate(&mut self, indication: ParentIndication) {
-        if self.indications.push_back(indication).is_err() {
-            defmt_or_log::warn!("[MAC] indication queue full, dropping {:?}", indication);
+    // as the end device's, but answers the commands each drain noted
+    async fn receive_data(
+        mac: &SoftMac<R, Self>,
+        buf: &mut [u8],
+    ) -> Result<DataIndication, MacError> {
+        loop {
+            {
+                let mut state = mac.queued_lock().await?;
+                let data = state.try_recv_data(buf, frame::AddressFilter::accepts);
+                let responded = state.respond().await;
+                if !state.role.indications.is_empty() {
+                    mac.shared.signal();
+                }
+                responded?;
+                if let Some(data) = data? {
+                    return Ok(DataIndication::new(data.len, data.lqi, data.src));
+                }
+            }
+            mac.rx.wait().await;
         }
-    }
-
-    fn superframe(&self) -> SuperframeSpecification {
-        SuperframeSpecification {
-            beacon_order: BeaconOrder::OnDemand,
-            superframe_order: SuperframeOrder::Inactive,
-            final_cap_slot: 15,
-            battery_life_extension: false,
-            pan_coordinator: self.pan_coordinator,
-            association_permit: self.association_permit,
-        }
-    }
-
-    fn holds_for(&self, device: DeviceAddress) -> bool {
-        self.transactions.iter().any(|t| t.dest == device)
     }
 }
 
-impl<R: Radio> State<R> {
-    pub(super) async fn respond(&mut self) -> Result<(), MacError> {
-        let Some(hooks) = self.parent.hooks else {
-            return Ok(());
-        };
-        if mem::take(&mut self.parent.owed_beacon) {
+impl<R: ParentRadio> SoftMac<R, Parent> {
+    /// Creates the MAC of a router or coordinator over an initialised radio.
+    pub fn new_parent(radio: R) -> Self {
+        let bsn = radio.random().random_u32() as u8;
+        Self::with_role(radio, Parent::new(bsn))
+    }
+}
+
+impl<R: ParentRadio> State<R, Parent> {
+    async fn respond(&mut self) -> Result<(), MacError> {
+        if mem::take(&mut self.role.owed_beacon) {
             self.transmit_beacon().await?;
         }
-        while let Some(device) = self.parent.owed_polls.pop() {
-            self.serve(hooks, device).await?;
+        while let Some(device) = self.role.owed_polls.pop() {
+            self.serve(device).await?;
         }
         Ok(())
     }
@@ -322,19 +355,19 @@ impl<R: Radio> State<R> {
             short => Address::Short(PanId(pan_id), MacShortAddress(short)),
         };
         let (psdu, len) = frame::beacon(
-            self.parent.bsn.next(),
+            self.role.bsn.next(),
             source,
-            self.parent.superframe(),
-            &self.parent.beacon_payload,
+            self.role.superframe(),
+            &self.role.beacon_payload,
         )?;
         self.transmit_unacked(&psdu[..len]).await
     }
 
     // 7.5.6.3; a device's transactions go out in arrival order (7.5.5)
-    async fn serve(&mut self, hooks: Hooks<R>, device: DeviceAddress) -> Result<(), MacError> {
-        let now = (hooks.now_us)(&self.radio);
+    async fn serve(&mut self, device: DeviceAddress) -> Result<(), MacError> {
+        let now = self.radio.now_us();
         let mut live = self
-            .parent
+            .role
             .transactions
             .iter()
             .enumerate()
@@ -345,7 +378,7 @@ impl<R: Radio> State<R> {
         };
         let more = live.next().is_some();
 
-        let transaction = &self.parent.transactions[index];
+        let transaction = &self.role.transactions[index];
         let mut psdu = transaction.psdu;
         let len = transaction.len;
         // frame pending is bit 4 of the frame control field (7.2.1.1.3)
@@ -358,25 +391,23 @@ impl<R: Radio> State<R> {
             Err(e) => return Err(e),
         };
 
-        let transaction = self.parent.transactions.remove(index);
-        if !self.parent.holds_for(device) {
-            (hooks.set_frame_pending)(&mut self.radio, device, false);
+        let transaction = self.role.transactions.remove(index);
+        if !self.role.holds_for(device) {
+            self.radio.set_frame_pending(device, false);
         }
-        self.parent.indicate(transaction.indication(status));
+        self.role.indicate(transaction.indication(status));
         Ok(())
     }
-}
 
-impl<R: ParentRadio> State<R> {
     fn enqueue(
         &mut self,
         dest: DeviceAddress,
         kind: TransactionKind,
         psdu: [u8; frame::MAX_PHY_PACKET_SIZE],
         len: usize,
-    ) -> Result<(), MacError> {
-        if self.parent.transactions.is_full() || !self.radio.set_frame_pending(dest, true) {
-            return Err(MacError::TransactionOverflow);
+    ) -> Result<(), ParentError> {
+        if self.role.transactions.is_full() || !self.radio.set_frame_pending(dest, true) {
+            return Err(ParentError::TransactionOverflow);
         }
         let transaction = Transaction {
             dest,
@@ -386,30 +417,30 @@ impl<R: ParentRadio> State<R> {
             len,
         };
         // capacity checked above
-        let _ = self.parent.transactions.push(transaction);
+        let _ = self.role.transactions.push(transaction);
         Ok(())
     }
 
     fn expire_transactions(&mut self) {
         let now = self.radio.now_us();
         while let Some(index) = self
-            .parent
+            .role
             .transactions
             .iter()
             .position(|t| t.expires_us <= now)
         {
-            let transaction = self.parent.transactions.remove(index);
-            if !self.parent.holds_for(transaction.dest) {
+            let transaction = self.role.transactions.remove(index);
+            if !self.role.holds_for(transaction.dest) {
                 self.radio.set_frame_pending(transaction.dest, false);
             }
-            self.parent
+            self.role
                 .indicate(transaction.indication(TransactionStatus::Expired));
         }
     }
 
     fn next_expiry_us(&self) -> Option<u64> {
         let now = self.radio.now_us();
-        self.parent
+        self.role
             .transactions
             .iter()
             .map(|t| t.expires_us.saturating_sub(now))
@@ -417,8 +448,8 @@ impl<R: ParentRadio> State<R> {
     }
 }
 
-impl<R: ParentRadio> ParentMac for SoftMac<R> {
-    async fn start(&self, pan_coordinator: bool) -> Result<(), MacError> {
+impl<R: ParentRadio> ParentMac for SoftMac<R, Parent> {
+    async fn start(&self, pan_coordinator: bool) -> Result<(), ParentError> {
         let mut state = self.lock().await?;
         // 7.1.14.1.3
         if state
@@ -426,24 +457,22 @@ impl<R: ParentRadio> ParentMac for SoftMac<R> {
             .short_address
             .is_none_or(|short| short == SHORT_ADDRESS_NONE)
         {
-            return Err(MacError::NoShortAddress);
+            return Err(ParentError::NoShortAddress);
         }
-        state.parent.pan_coordinator = pan_coordinator;
-        state.parent.hooks = Some(Hooks::new());
-        state.config.pan_coordinator = pan_coordinator;
-        let config = state.config;
-        state.apply(config);
+        state.radio.set_pan_coordinator(pan_coordinator);
+        state.role.pan_coordinator = pan_coordinator;
+        state.role.started = true;
         Ok(())
     }
 
-    async fn set_association_permit(&self, permit: bool) -> Result<(), MacError> {
-        self.lock().await?.parent.association_permit = permit;
+    async fn set_association_permit(&self, permit: bool) -> Result<(), ParentError> {
+        self.lock().await?.role.association_permit = permit;
         Ok(())
     }
 
-    async fn set_beacon_payload(&self, payload: &[u8]) -> Result<(), MacError> {
-        let payload = Vec::from_slice(payload).map_err(|_| MacError::InvalidParameter)?;
-        self.lock().await?.parent.beacon_payload = payload;
+    async fn set_beacon_payload(&self, payload: &[u8]) -> Result<(), ParentError> {
+        let payload = Vec::from_slice(payload).map_err(|_| ParentError::InvalidParameter)?;
+        self.lock().await?.role.beacon_payload = payload;
         Ok(())
     }
 
@@ -452,9 +481,9 @@ impl<R: ParentRadio> ParentMac for SoftMac<R> {
         device: ExtendedAddress,
         short_address: MacShortAddress,
         status: AssociationStatus,
-    ) -> Result<(), MacError> {
+    ) -> Result<(), ParentError> {
         let mut state = self.lock().await?;
-        let pan_id = state.config.pan_id.ok_or(MacError::InvalidParameter)?;
+        let pan_id = state.config.pan_id.ok_or(ParentError::InvalidParameter)?;
         let (psdu, len) = frame::association_response(
             state.seq.next(),
             PanId(pan_id),
@@ -476,10 +505,10 @@ impl<R: ParentRadio> ParentMac for SoftMac<R> {
         dest: Address,
         payload: &[u8],
         handle: u8,
-    ) -> Result<(), MacError> {
+    ) -> Result<(), ParentError> {
         // a broadcast is never held for a poll
         if frame::is_broadcast(dest) {
-            return Err(MacError::InvalidParameter);
+            return Err(ParentError::InvalidParameter);
         }
         let mut state = self.lock().await?;
         let source = Some(state.source_address(dest.pan_id()));
@@ -488,12 +517,12 @@ impl<R: ParentRadio> ParentMac for SoftMac<R> {
         state.enqueue(dest.into(), TransactionKind::Data { handle }, psdu, len)
     }
 
-    async fn next_indication(&self) -> Result<ParentIndication, MacError> {
+    async fn next_indication(&self) -> Result<ParentIndication, ParentError> {
         loop {
             let expiry_us = {
                 let mut state = self.lock().await?;
                 state.expire_transactions();
-                if let Some(indication) = state.parent.indications.pop_front() {
+                if let Some(indication) = state.role.indications.pop_front() {
                     return Ok(indication);
                 }
                 state.next_expiry_us()
@@ -502,11 +531,11 @@ impl<R: ParentRadio> ParentMac for SoftMac<R> {
                 Some(us) => {
                     let mut timer = self.delay.clone();
                     select! {
-                        () = self.indicated.wait() => {},
+                        () = self.shared.wait() => {},
                         () = timer.delay_us(u32::try_from(us).unwrap_or(u32::MAX)) => {},
                     }
                 }
-                None => self.indicated.wait().await,
+                None => self.shared.wait().await,
             }
         }
     }
@@ -554,8 +583,8 @@ mod tests {
         }
     }
 
-    fn parent(radio: &MockRadio, pan_coordinator: bool) -> SoftMac<MockRadio> {
-        let mac = SoftMac::new(radio.clone());
+    fn parent(radio: &MockRadio, pan_coordinator: bool) -> SoftMac<MockRadio, Parent> {
+        let mac = SoftMac::new_parent(radio.clone());
         block_on(mac.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
         block_on(mac.start(pan_coordinator)).unwrap();
         mac
@@ -584,7 +613,7 @@ mod tests {
     }
 
     // what the rx loop does with every frame queued so far
-    fn receive_queued(mac: &SoftMac<MockRadio>) {
+    fn receive_queued(mac: &SoftMac<MockRadio, Parent>) {
         let mut buf = [0u8; frame::MAX_PHY_PACKET_SIZE];
         let mut cx = Context::from_waker(Waker::noop());
         let mut receive = pin!(mac.receive(&mut buf));
@@ -609,7 +638,7 @@ mod tests {
     #[test]
     fn a_beacon_request_is_ignored_until_started() {
         let radio = MockRadio::acking();
-        let mac = SoftMac::new(radio.clone());
+        let mac = SoftMac::new_parent(radio.clone());
         block_on(mac.configure(MacConfig::joined(15, PAN, ShortAddress(US)))).unwrap();
 
         radio.queue_beacon_request();
@@ -643,9 +672,12 @@ mod tests {
 
     #[test]
     fn start_needs_a_short_address() {
-        let mac = SoftMac::new(MockRadio::acking());
+        let mac = SoftMac::new_parent(MockRadio::acking());
         let error = block_on(mac.start(false)).unwrap_err();
-        assert!(matches!(error, MacError::NoShortAddress), "got {error:?}");
+        assert!(
+            matches!(error, ParentError::NoShortAddress),
+            "got {error:?}"
+        );
     }
 
     #[test]
@@ -656,7 +688,13 @@ mod tests {
         radio.queue_association_request(CHILD, us(), capabilities());
         receive_queued(&mac);
 
-        assert!(!block_on(mac.state.lock()).unwrap().parent.has_indications());
+        assert!(
+            block_on(mac.state.lock())
+                .unwrap()
+                .role
+                .indications
+                .is_empty()
+        );
     }
 
     #[test]
@@ -821,7 +859,7 @@ mod tests {
 
         let error = block_on(mac.transmit_indirect(child_short(), b"x", 99)).unwrap_err();
         assert!(
-            matches!(error, MacError::TransactionOverflow),
+            matches!(error, ParentError::TransactionOverflow),
             "got {error:?}"
         );
     }
@@ -840,7 +878,7 @@ mod tests {
         receive_queued(&mac);
 
         assert_eq!(sent(&radio).len(), 1);
-        assert!(radio.config().pan_coordinator);
+        assert!(radio.pan_coordinator());
     }
 
     #[test]

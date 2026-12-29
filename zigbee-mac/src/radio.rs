@@ -4,7 +4,6 @@
 //!
 //! [`SoftMac`]: crate::mlme::SoftMac
 use embedded_hal_async::delay::DelayNs;
-#[cfg(feature = "parent")]
 use ieee802154::mac::Address;
 
 use crate::mlme::MacError;
@@ -56,7 +55,6 @@ pub fn rssi_to_lqi(rssi: i8) -> u8 {
 }
 
 /// The radio's complete configuration, applied as a whole.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct RadioConfig {
@@ -71,10 +69,6 @@ pub struct RadioConfig {
     /// `macRxOnWhenIdle` (7.4.2); `false` lets the radio sleep between
     /// transmissions.
     pub rx_on_when_idle: bool,
-    /// This device is the PAN coordinator, so it also accepts frames from its
-    /// PAN that carry no destination address (7.5.6.2).
-    #[cfg(feature = "parent")]
-    pub pan_coordinator: bool,
 }
 
 impl Default for RadioConfig {
@@ -85,8 +79,6 @@ impl Default for RadioConfig {
             short_address: None,
             promiscuous: false,
             rx_on_when_idle: false,
-            #[cfg(feature = "parent")]
-            pan_coordinator: false,
         }
     }
 }
@@ -174,19 +166,22 @@ pub trait Radio {
 }
 
 /// A radio that can serve as a parent to devices that poll it (7.5.6.3).
-#[cfg(feature = "parent")]
 pub trait ParentRadio: Radio {
     /// Sets whether the acknowledgement to a data request from `device`
     /// announces pending data; `false` if the radio has no room for another
     /// device.
     fn set_frame_pending(&mut self, device: DeviceAddress, pending: bool) -> bool;
 
+    /// Makes the radio also accept frames from its PAN that carry no
+    /// destination address, as the PAN coordinator does (7.5.6.2); kept
+    /// across [`Radio::configure`].
+    fn set_pan_coordinator(&mut self, pan_coordinator: bool);
+
     /// A monotonic clock in microseconds.
     fn now_us(&self) -> u64;
 }
 
 /// A device address without its PAN identifier.
-#[cfg(feature = "parent")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum DeviceAddress {
@@ -196,7 +191,6 @@ pub enum DeviceAddress {
     Extended(u64),
 }
 
-#[cfg(feature = "parent")]
 impl From<Address> for DeviceAddress {
     fn from(address: Address) -> Self {
         match address {
