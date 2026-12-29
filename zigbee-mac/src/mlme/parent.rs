@@ -246,7 +246,7 @@ impl<R> ParentState<R> {
                 let Some(device) = decoded.header.source.map(DeviceAddress::from) else {
                     return;
                 };
-                if false {
+                if !self.owed_polls.contains(&device) && self.owed_polls.push(device).is_err() {
                     defmt_or_log::warn!("[MAC] too many polls at once, dropping {:?}", device);
                 }
             }
@@ -521,6 +521,8 @@ mod tests {
     use core::task::Poll;
     use core::task::Waker;
     use std::thread::yield_now;
+    use std::time::Duration;
+    use std::time::Instant;
     use std::vec::Vec;
 
     use byte::BytesExt;
@@ -538,13 +540,16 @@ mod tests {
     const CHILD: u64 = 0xa4c1_0000_0000_0042;
     const CHILD_SHORT: u16 = 0x5c3e;
 
+    // fails instead of hanging when the awaited indication never comes
     fn block_on<T>(future: impl Future<Output = T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut future = pin!(future);
         let mut cx = Context::from_waker(Waker::noop());
         loop {
             if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
                 return value;
             }
+            assert!(Instant::now() < deadline, "the future did not complete");
             yield_now();
         }
     }
