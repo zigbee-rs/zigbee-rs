@@ -29,6 +29,19 @@ use crate::radio::RadioConfig;
 use crate::radio::RandomSource;
 use crate::radio::RxWaiter;
 
+mod parent;
+mod role;
+pub use parent::MAX_BEACON_PAYLOAD_LENGTH;
+pub use parent::MAX_INDICATIONS;
+pub use parent::MAX_TRANSACTIONS;
+pub use parent::Parent;
+pub use parent::ParentError;
+pub use parent::ParentIndication;
+pub use parent::ParentMac;
+pub use parent::TransactionStatus;
+pub use role::EndDevice;
+pub use role::Role;
+
 pub const MAX_IEEE802154_CHANNELS: usize = 27;
 
 /// The most networks one scan reports, across all channels.
@@ -449,12 +462,13 @@ const ASSOCIATE_POLL_RETRIES: u8 = 5;
 
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
-struct State<R: Radio> {
+struct State<R: Radio, P> {
     radio: R,
     delay: R::Delay,
     seq: frame::SeqNumber,
     config: RadioConfig,
     applied: RadioConfig,
+    role: P,
 }
 
 /// The MAC sub-layer as the network layer uses it: the MLME and MCPS
@@ -519,17 +533,24 @@ pub trait Mac {
 
 /// The [`Mac`] over a [`Radio`]: builds and parses the frames itself
 /// and leaves the radio only transmit and receive.
-pub struct SoftMac<R: Radio> {
-    state: FairMutex<State<R>>,
+pub struct SoftMac<R: Radio, P: Role<R> = EndDevice> {
+    state: FairMutex<State<R, P>>,
     delay: R::Delay,
     rx: R::RxWaiter,
     random: R::Random,
     ieee_address: u64,
+    shared: P::Shared,
 }
 
 impl<R: Radio> SoftMac<R> {
-    /// Creates the MLME over an initialised radio.
-    pub fn new(mut radio: R) -> Self {
+    /// Creates the MAC of an end device over an initialised radio.
+    pub fn new(radio: R) -> Self {
+        Self::with_role(radio, EndDevice)
+    }
+}
+
+impl<R: Radio, P: Role<R>> SoftMac<R, P> {
+    fn with_role(mut radio: R, role: P) -> Self {
         let ieee_address = radio.ieee_address();
         let delay = radio.delay();
         let rx = radio.rx_waiter();
@@ -544,11 +565,13 @@ impl<R: Radio> SoftMac<R> {
                 seq: frame::SeqNumber::new(random.random_u32() as u8),
                 config,
                 applied: config,
+                role,
             }),
             delay,
             rx,
             random,
             ieee_address,
+            shared: P::Shared::default(),
         }
     }
 
@@ -557,14 +580,14 @@ impl<R: Radio> SoftMac<R> {
         delay.delay_ms(u32::try_from(ms).unwrap_or(u32::MAX)).await;
     }
 
-    async fn lock(&self) -> Result<FairMutexGuard<'_, State<R>>, MacError> {
+    async fn lock(&self) -> Result<FairMutexGuard<'_, State<R, P>>, MacError> {
         select! {
             () = self.wait_ms(RADIO_LOCK_TIMEOUT_MS) => Err(MacError::RadioLockTimeout),
             guard = self.queued_lock() => guard,
         }
     }
 
-    async fn queued_lock(&self) -> Result<FairMutexGuard<'_, State<R>>, MacError> {
+    async fn queued_lock(&self) -> Result<FairMutexGuard<'_, State<R, P>>, MacError> {
         self.state.lock().await.map_err(|_| {
             defmt_or_log::warn!("[MAC] radio lock queue full");
             MacError::RadioLockQueueFull
@@ -575,7 +598,8 @@ impl<R: Radio> SoftMac<R> {
         loop {
             {
                 let mut state = self.queued_lock().await?;
-                if let Some(data) = state.try_recv_data(buf, frame::AddressFilter::accepts)? {
+                let data = state.try_recv_data(buf, frame::AddressFilter::accepts);
+                if let Some(data) = data? {
                     return Ok(DataIndication::new(data.len, data.lqi, data.src));
                 }
             }
@@ -584,7 +608,7 @@ impl<R: Radio> SoftMac<R> {
     }
 }
 
-impl<R: Radio> Mac for SoftMac<R> {
+impl<R: Radio, P: Role<R>> Mac for SoftMac<R, P> {
     fn ieee_address(&self) -> IeeeAddress {
         IeeeAddress(self.ieee_address)
     }
@@ -627,7 +651,7 @@ impl<R: Radio> Mac for SoftMac<R> {
     }
 
     async fn receive(&self, buf: &mut [u8]) -> Result<DataIndication, MacError> {
-        let indication = self.receive_data(buf).await?;
+        let indication = P::receive_data(self, buf).await?;
         defmt_or_log::trace!("[MLME] rx data, len={}", indication.len);
         Ok(indication)
     }
@@ -641,7 +665,7 @@ impl<R: Radio> Mac for SoftMac<R> {
     }
 }
 
-impl<R: Radio> State<R> {
+impl<R: Radio, P: Role<R>> State<R, P> {
     fn source_address(&self, pan_id: PanId) -> Address {
         frame::source_address(
             pan_id,
@@ -773,9 +797,12 @@ impl<R: Radio> State<R> {
             else {
                 continue;
             };
-            if !accepts(&filter, decoded.header.destination) {
+            let accepted = accepts(&filter, decoded.header.destination)
+                || P::accepts_without_destination(self, &decoded.header);
+            if !accepted {
                 continue;
             }
+            P::note_command(self, &decoded);
             if let Some((len, lqi)) =
                 frame::copy_data_payload(&decoded.content, decoded.payload, meta.lqi, buf)
             {

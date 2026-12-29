@@ -22,6 +22,7 @@ application. The backend features pull in whatever their silicon's crates need.
 | Configuration | `MacConfig`, `ScanType`, `ScanResult`, `PanDescriptor`, `AssociationResponse` |
 | Addressing | `Address`, `ExtendedAddress`, `PanId`, `MacShortAddress`, re-exported from [`ieee802154`](https://crates.io/crates/ieee802154) |
 | Errors | `MacError` |
+| Parent | `ParentMac`, `ParentRadio` — what a router or coordinator adds (see below) |
 
 ## Radio backends
 
@@ -86,6 +87,22 @@ They share one `esp-radio` backed backend (`zigbee_mac::esp`), and the chip feat
 which chip the `esp-*` crates are built for. The features are mutually exclusive, and no backend is enabled by default.
 
 Implementing `Radio`, or `Mac` for a radio with its own MAC, is the only thing a new platform needs; nothing above this crate has to change.
+
+## Parent devices
+
+Routers and coordinators need more of the MAC than an end device: they answer beacon
+requests, let devices associate, and hold frames for children that sleep and poll. The role
+is part of the type, `SoftMac<R, P = EndDevice>`:
+
+- `SoftMac::new(radio)` is an end device and implements `Mac`.
+- `SoftMac::new_parent(radio)` is a `SoftMac<R, Parent>` and also implements `ParentMac`:
+  MLME-START, `macAssociationPermit`, `macBeaconPayload`, MLME-ASSOCIATE.indication and
+  .response, MCPS-DATA with indirect transmission, and MLME-COMM-STATUS. It needs an
+  `R: ParentRadio`, which adds a per-device frame pending table for the acknowledgement to a
+  data request, PAN coordinator filtering and a monotonic clock.
+
+An end device carries none of the parent's state or code. `MockRadio` implements
+`ParentRadio`; no hardware backend does yet.
 
 ## 🏛️ License
 

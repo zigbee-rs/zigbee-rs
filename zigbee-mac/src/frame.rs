@@ -8,6 +8,10 @@ use ieee802154::mac::Header;
 use ieee802154::mac::PanId;
 use ieee802154::mac::ShortAddress;
 use ieee802154::mac::beacon::Beacon;
+use ieee802154::mac::beacon::GuaranteedTimeSlotInformation;
+use ieee802154::mac::beacon::PendingAddress;
+use ieee802154::mac::beacon::SuperframeSpecification;
+use ieee802154::mac::command::AssociationStatus;
 use ieee802154::mac::command::CapabilityInformation;
 use ieee802154::mac::command::Command;
 use ieee802154::mac::security::SecurityContext;
@@ -187,6 +191,78 @@ pub(crate) fn data(
     buf[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
 
     Ok(hdr_len + payload.len())
+}
+
+pub(crate) fn beacon(
+    bsn: u8,
+    source: Address,
+    superframe_spec: SuperframeSpecification,
+    payload: &[u8],
+) -> Result<([u8; MAX_PHY_PACKET_SIZE], usize), MacError> {
+    let header = Header {
+        frame_type: FrameType::Beacon,
+        frame_pending: false,
+        ack_request: false,
+        pan_id_compress: false,
+        seq_no_suppress: false,
+        ie_present: false,
+        version: FrameVersion::Ieee802154_2003,
+        seq: bsn,
+        destination: None,
+        source: Some(source),
+        auxiliary_security_header: None,
+    };
+    let beacon = Beacon {
+        superframe_spec,
+        guaranteed_time_slot_info: GuaranteedTimeSlotInformation::new(),
+        pending_address: PendingAddress::new(),
+    };
+
+    let mut buf = [0u8; MAX_PHY_PACKET_SIZE];
+    let offset = &mut 0;
+    buf.write_with(offset, header, &Some(&mut SecurityContext::no_security()))?;
+    buf.write_with(offset, FrameContent::Beacon(beacon), ())?;
+    if payload.len() > buf.len() - *offset - FCS_LEN {
+        return Err(MacError::FrameTooLong);
+    }
+    buf[*offset..*offset + payload.len()].copy_from_slice(payload);
+
+    Ok((buf, *offset + payload.len()))
+}
+
+// 7.3.1.2
+pub(crate) fn association_response(
+    seq: u8,
+    pan_id: PanId,
+    device: ExtendedAddress,
+    coordinator: ExtendedAddress,
+    short_address: ShortAddress,
+    status: AssociationStatus,
+) -> Result<([u8; MAX_PHY_PACKET_SIZE], usize), MacError> {
+    let header = Header {
+        frame_type: FrameType::MacCommand,
+        frame_pending: false,
+        ack_request: true,
+        pan_id_compress: true,
+        seq_no_suppress: false,
+        ie_present: false,
+        version: FrameVersion::Ieee802154_2003,
+        seq,
+        destination: Some(Address::Extended(pan_id, device)),
+        source: Some(Address::Extended(pan_id, coordinator)),
+        auxiliary_security_header: None,
+    };
+
+    let mut buf = [0u8; MAX_PHY_PACKET_SIZE];
+    let offset = &mut 0;
+    buf.write_with(offset, header, &Some(&mut SecurityContext::no_security()))?;
+    buf.write_with(
+        offset,
+        FrameContent::Command(Command::AssociationResponse(short_address, status)),
+        (),
+    )?;
+
+    Ok((buf, *offset))
 }
 
 pub(crate) fn copy_data_payload(
