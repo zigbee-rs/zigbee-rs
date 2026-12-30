@@ -12,8 +12,10 @@ use core::sync::atomic::Ordering;
 use zigbee_core::zdo::ClusterReply;
 use zigbee_core::zdo::ClusterRequest;
 use zigbee_core::zdo::ClusterRequestHandler;
+use zigbee_types::sync::Notify;
 
 use crate::frame::Status;
+use crate::observe::Observable;
 use crate::reporting::AttributeReporting;
 use crate::server::ClusterServer;
 use crate::types::descriptors::AttrInfo;
@@ -203,7 +205,18 @@ const ATTRIBUTES: &[AttrInfo] = &[
 pub struct PowerConfigurationServer<'a> {
     battery_voltage: AtomicU8,
     battery_percentage: AtomicU8,
+    changes: Notify,
     reporting: Option<&'a dyn AttributeReporting>,
+}
+
+/// Battery readings of a [`PowerConfigurationServer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BatteryState {
+    /// Latest battery voltage.
+    pub voltage: BatteryVoltage,
+    /// Latest remaining capacity.
+    pub percentage: BatteryPercentage,
 }
 
 impl<'a> PowerConfigurationServer<'a> {
@@ -213,6 +226,7 @@ impl<'a> PowerConfigurationServer<'a> {
         Self {
             battery_voltage: AtomicU8::new(UNKNOWN),
             battery_percentage: AtomicU8::new(UNKNOWN),
+            changes: Notify::new(),
             reporting: None,
         }
     }
@@ -232,7 +246,9 @@ impl<'a> PowerConfigurationServer<'a> {
 
     /// Record a battery voltage (ZCL 3.3.2.2.3.1).
     pub fn set_battery_voltage(&self, voltage: BatteryVoltage) {
-        self.battery_voltage.store(voltage.raw(), Ordering::Relaxed);
+        if self.battery_voltage.swap(voltage.raw(), Ordering::Relaxed) != voltage.raw() {
+            self.changes.notify();
+        }
     }
 
     /// Latest remaining capacity.
@@ -242,8 +258,28 @@ impl<'a> PowerConfigurationServer<'a> {
 
     /// Record a remaining capacity (ZCL 3.3.2.2.3.2).
     pub fn set_battery_percentage(&self, percentage: BatteryPercentage) {
-        self.battery_percentage
-            .store(percentage.raw(), Ordering::Relaxed);
+        if self
+            .battery_percentage
+            .swap(percentage.raw(), Ordering::Relaxed)
+            != percentage.raw()
+        {
+            self.changes.notify();
+        }
+    }
+}
+
+impl Observable for PowerConfigurationServer<'_> {
+    type State = BatteryState;
+
+    fn state(&self) -> BatteryState {
+        BatteryState {
+            voltage: self.battery_voltage(),
+            percentage: self.battery_percentage(),
+        }
+    }
+
+    fn changes(&self) -> &Notify {
+        &self.changes
     }
 }
 

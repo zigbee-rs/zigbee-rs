@@ -4,8 +4,8 @@
 //!
 //! Lets a commissioning tool ask a device to make itself physically
 //! identifiable for a number of seconds. [`IdentifyServer`] owns the
-//! countdown; the application decides what identifying looks like by polling
-//! [`IdentifyServer::is_identifying`].
+//! countdown; the application decides what identifying looks like by checking
+//! [`IdentifyServer::is_identifying`] or subscribing to its changes.
 
 use core::sync::atomic::AtomicU16;
 use core::sync::atomic::Ordering;
@@ -14,6 +14,7 @@ use byte::BytesExt;
 use zigbee_core::zdo::ClusterReply;
 use zigbee_core::zdo::ClusterRequest;
 use zigbee_core::zdo::ClusterRequestHandler;
+use zigbee_types::sync::Notify;
 
 use crate::frame::Status;
 use crate::frame::ZclFrame;
@@ -21,6 +22,7 @@ use crate::frame::header::ZclHeader;
 use crate::frame::header::command_identifier::CommandIdentifier;
 use crate::frame::header::frame_control::FrameControl;
 use crate::frame::payload::ZclFramePayload;
+use crate::observe::Observable;
 use crate::server::ClusterCommand;
 use crate::server::ClusterServer;
 use crate::server::CommandOutcome;
@@ -76,10 +78,11 @@ const CLUSTER_RESPONSE_FRAME_CONTROL: u8 = 0x19;
 /// Identify cluster server.
 ///
 /// The countdown is not automatic: call [`IdentifyServer::tick`] once a
-/// second.
+/// second while identifying.
 #[derive(Debug, Default)]
 pub struct IdentifyServer {
     identify_time: AtomicU16,
+    changes: Notify,
 }
 
 #[cfg(feature = "defmt")]
@@ -98,6 +101,7 @@ impl IdentifyServer {
     pub const fn new() -> Self {
         Self {
             identify_time: AtomicU16::new(0),
+            changes: Notify::new(),
         }
     }
 
@@ -108,7 +112,9 @@ impl IdentifyServer {
 
     /// Enter (or leave, with `0`) the identify state for `seconds`.
     pub fn set_identify_time(&self, seconds: u16) {
-        self.identify_time.store(seconds, Ordering::Relaxed);
+        if self.identify_time.swap(seconds, Ordering::Relaxed) != seconds {
+            self.changes.notify();
+        }
     }
 
     /// Whether the device should currently be making itself identifiable.
@@ -122,6 +128,19 @@ impl IdentifyServer {
         let remaining = self.identify_time().saturating_sub(seconds);
         self.set_identify_time(remaining);
         remaining
+    }
+}
+
+impl Observable for IdentifyServer {
+    /// Seconds remaining in the identify state; `0` means not identifying.
+    type State = u16;
+
+    fn state(&self) -> u16 {
+        self.identify_time()
+    }
+
+    fn changes(&self) -> &Notify {
+        &self.changes
     }
 }
 

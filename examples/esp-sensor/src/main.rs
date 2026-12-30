@@ -20,11 +20,6 @@ use zigbee::LogicalType;
 use zigbee::NetworkConfig;
 use zigbee::PowerSource;
 use zigbee::TimingConfig;
-use zigbee::aps::aib;
-use zigbee::aps::apsde::ApsdeSapConfirmStatus;
-use zigbee::config::StackConfig;
-use zigbee::nwk::nib::CapabilityInformation;
-use zigbee::zdo::config::DiscoveryType;
 use zigbee::apl::descriptors::DeviceDescriptors;
 use zigbee::apl::descriptors::node_descriptor::FrequencyBands;
 use zigbee::apl::descriptors::node_descriptor::NodeDescriptor;
@@ -32,12 +27,18 @@ use zigbee::apl::descriptors::node_power_descriptor::NodePowerDescriptor;
 use zigbee::apl::descriptors::node_power_descriptor::PowerSources;
 use zigbee::apl::descriptors::simple_descriptor::ClusterList;
 use zigbee::apl::descriptors::simple_descriptor::SimpleDescriptor;
+use zigbee::aps::aib;
+use zigbee::aps::apsde::ApsdeSapConfirmStatus;
+use zigbee::config::StackConfig;
+use zigbee::nwk::nib::CapabilityInformation;
+use zigbee::zdo::config::DiscoveryType;
 use zigbee_cluster_library::clusters::general::basic;
 use zigbee_cluster_library::clusters::general::basic::BasicServer;
 use zigbee_cluster_library::clusters::general::identify;
 use zigbee_cluster_library::clusters::general::identify::IdentifyServer;
 use zigbee_cluster_library::clusters::measurement::temperature;
 use zigbee_cluster_library::clusters::measurement::temperature::TemperatureMeasurementServer;
+use zigbee_cluster_library::observe::Observable;
 use zigbee_cluster_library::profile;
 use zigbee_cluster_library::reporting::AttributeReportBuilder;
 use zigbee_cluster_library::reporting::AttributeReporting;
@@ -229,11 +230,13 @@ async fn stack_task(stack: &'static Stack) {
     esp_hal::system::software_reset();
 }
 
-/// Counts the Identify state down once a second (ZCL 3.5.2.2.1); a real device
-/// would blink an LED here.
+/// Counts the Identify state down once a second (ZCL 3.5.2.2.1), sleeping
+/// while not identifying; a real device would blink an LED here.
 #[embassy_executor::task]
 async fn identify_task() {
+    let mut identify = IDENTIFY.subscribe();
     loop {
+        identify.until(|remaining| *remaining > 0).await;
         Timer::after_secs(1).await;
         if IDENTIFY.is_identifying() {
             println!("Identifying ({}s remaining)", IDENTIFY.tick(1));
